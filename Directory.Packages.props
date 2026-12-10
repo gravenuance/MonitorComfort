@@ -16,14 +16,14 @@
     <PackageVersion Include="Tmds.DBus.Protocol" Version="0.95.2" />
 
     <!-- Logging -->
-    <PackageVersion Include="Serilog" Version="4.4.1" />
+    <PackageVersion Include="Serilog" Version="4.4.2" />
     <PackageVersion Include="Serilog.Sinks.File" Version="7.0.0" />
 
     <!-- Test. A newer xunit.v3 can pull a Microsoft.Testing.Platform that an older CodeCoverage fails
          to load (IDataConsumer TypeLoadException); run the tests with coverage after bumping either. -->
-    <PackageVersion Include="xunit.v3" Version="4.0.3" />
+    <PackageVersion Include="xunit.v3" Version="4.0.4" />
     <PackageVersion Include="Microsoft.Testing.Extensions.CodeCoverage" Version="18.12.0" />
-    <PackageVersion Include="Microsoft.Extensions.TimeProvider.Testing" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.Extensions.TimeProvider.Testing" Version="11.1.0" />
   </ItemGroup>
 
 </Project>
