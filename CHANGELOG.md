@@ -11,6 +11,9 @@
 - Existing `settings.json` (including v1/v2 migrations), `original-monitor-settings.json`, `ui-state.json`, environment variables (`MONITORCOMFORT_CACHE_DIR`, `MONITORCOMFORT_LOG_LEVEL`), and CLI flags remain compatible.
 - Source files remain MIT-licensed; compiled binaries linked with Slint are distributed under GPLv3.
 
+### Fixed
+- A monitor that accepts colour changes but ignores them, for example because a picture mode locks its colours, now shows as *Brightness only* after three tries instead of being sent the same change every minute.
+
 ## 0.6.2 — 2026-11-25
 
 ### Changed

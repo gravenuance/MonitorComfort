@@ -425,6 +425,7 @@ struct SupportEntry {
     support: MonitorSupport,
     verified: bool,
     in_user_preset: bool,
+    lost_colours: u32,
     failed_checks: i32,
     next_check: Option<DateTime<Utc>>,
 }
@@ -435,6 +436,7 @@ impl Default for SupportEntry {
             support: MonitorSupport::Unknown,
             verified: false,
             in_user_preset: false,
+            lost_colours: 0,
             failed_checks: 0,
             next_check: None,
         }
@@ -448,6 +450,9 @@ pub struct MonitorSupportCache {
 }
 
 impl MonitorSupportCache {
+    /// Colours lost in this many checks in a row mean the monitor ignores them.
+    const MAX_LOST_COLOURS: u32 = 3;
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -534,6 +539,7 @@ impl MonitorSupportCache {
         for entry in self.entries.values_mut() {
             entry.verified = false;
             entry.in_user_preset = false;
+            entry.lost_colours = 0;
             entry.failed_checks = 0;
             entry.next_check = None;
         }
@@ -558,6 +564,29 @@ impl MonitorSupportCache {
                 },
             );
         }
+    }
+
+    /// The monitor kept the colours written last, or reported its user preset.
+    pub fn colours_held(&mut self, monitor_id: &str) {
+        if let Some(entry) = self.entries.get_mut(&Self::key(monitor_id)) {
+            entry.lost_colours = 0;
+        }
+    }
+
+    /// The colours written last are gone, so the preset is verified again. Returns `true` once the
+    /// monitor keeps ignoring colours: it then counts as brightness only until it is classified again.
+    pub fn colours_lost(&mut self, monitor_id: &str) -> bool {
+        let Some(entry) = self.entries.get_mut(&Self::key(monitor_id)) else {
+            return false;
+        };
+        entry.in_user_preset = false;
+        entry.lost_colours += 1;
+        if entry.lost_colours < Self::MAX_LOST_COLOURS {
+            return false;
+        }
+        entry.lost_colours = 0;
+        entry.support = MonitorSupport::BrightnessOnly;
+        true
     }
 
     pub fn forget_user_presets(&mut self) {

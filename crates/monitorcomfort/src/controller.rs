@@ -681,7 +681,7 @@ impl ComfortController {
         monitor_settings: MonitorSettings,
         rewrite_all: bool,
     ) {
-        let colour = support == MonitorSupport::BrightnessAndColour
+        let mut colour = support == MonitorSupport::BrightnessAndColour
             && self.ensure_user_colour_preset(state, monitor).await;
 
         let key = monitor.id().to_ascii_lowercase();
@@ -696,7 +696,19 @@ impl ComfortController {
             }
             Some(actual) => {
                 if colour && WritePolicy::gains_changed_externally(last_written, Some(actual)) {
-                    state.cache.set_in_user_preset(monitor.id(), false);
+                    if rewrite_all {
+                        // A monitor that is still waking up may drop writes; that doesn't count against it.
+                        state.cache.set_in_user_preset(monitor.id(), false);
+                    } else if state.cache.colours_lost(monitor.id()) {
+                        warn!(
+                            monitor_id = monitor.id(),
+                            name = monitor.name(),
+                            "Monitor ignores colour changes; adjusting brightness only"
+                        );
+                        colour = false;
+                    }
+                } else if colour && last_written.is_some() {
+                    state.cache.colours_held(monitor.id());
                 }
                 Some(actual)
             }
@@ -776,6 +788,7 @@ impl ComfortController {
         }
         if monitor.read_vcp(VcpCode::ColourPreset) == Some(WritePolicy::USER_COLOUR_PRESET) {
             state.cache.set_in_user_preset(monitor.id(), true);
+            state.cache.colours_held(monitor.id());
             return true;
         }
 
@@ -885,6 +898,8 @@ mod tests {
         has_caps: bool,
         values: HashMap<VcpCode, i32>,
         writes: Vec<(VcpCode, i32)>,
+        /// Accepts colour writes without acting on them, like a picture mode that locks colours.
+        colour_locked: bool,
     }
 
     struct FakeMonitorHandleOwned {
@@ -909,7 +924,9 @@ mod tests {
         }
         fn write_vcp(&self, code: VcpCode, value: i32) -> Result<(), String> {
             let mut g = self.shared.lock().expect("lock");
-            g.values.insert(code, value);
+            if code == VcpCode::Brightness || !g.colour_locked {
+                g.values.insert(code, value);
+            }
             g.writes.push((code, value));
             Ok(())
         }
@@ -1050,6 +1067,7 @@ mod tests {
             has_caps: true,
             values,
             writes: Vec::new(),
+            colour_locked: false,
         }))
     }
 
@@ -1156,6 +1174,108 @@ mod tests {
                 (VcpCode::ColourPreset, 0x05),
                 (VcpCode::Brightness, 90),
             ]
+        );
+    }
+
+    /// A controller for one monitor with a warm daytime target of 5000K at 55%.
+    fn warm_controller(
+        dir: &std::path::Path,
+        monitor: &Arc<Mutex<SharedMonitorState>>,
+    ) -> (Arc<ComfortController>, Arc<FakeMonitors>, Arc<FakeClock>) {
+        let settings = SettingsService::new(SettingsFiles::settings(dir));
+        settings.update(|s| {
+            let mut next = s.clone();
+            next.location = Some(GeoLocation::new(52.52, 13.405).expect("coords"));
+            next.day.brightness = 55;
+            next.day.kelvin = 5000;
+            next
+        });
+        let clock = Arc::new(FakeClock::new(
+            Utc.with_ymd_and_hms(2026, 6, 15, 11, 0, 0).unwrap(),
+        ));
+        let backend = Arc::new(FakeMonitors::with(vec![Arc::clone(monitor)]));
+        let ambient = AmbientLightService::new(
+            Arc::clone(&settings),
+            Arc::new(NullMeter),
+            Arc::new(NullIdle),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(|| false),
+        );
+        let controller = ComfortController::new(
+            settings,
+            Arc::clone(&backend) as Arc<dyn MonitorBackend>,
+            Arc::new(FakeFullscreen(Mutex::new(FullscreenDetection::None))),
+            SettingsFiles::originals(dir),
+            ambient,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        (controller, backend, clock)
+    }
+
+    async fn step_minutes(controller: &ComfortController, clock: &FakeClock, minutes: usize) {
+        for _ in 0..minutes {
+            clock.advance(Duration::from_mins(1));
+            controller.step_once().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn monitor_ignoring_colour_gets_brightness_only_until_displays_change() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mon = make_monitor("AOC2402", r"\\.\DISPLAY1", 80, true);
+        mon.lock().expect("lock").colour_locked = true;
+        let (controller, backend, clock) = warm_controller(dir.path(), &mon);
+
+        controller.step_once().await;
+        step_minutes(&controller, &clock, 10).await;
+        assert_eq!(
+            controller.status().monitors[0].support,
+            MonitorSupport::BrightnessOnly
+        );
+
+        {
+            let mut state = mon.lock().expect("lock");
+            state.writes.clear();
+            state.values.insert(VcpCode::Brightness, 90);
+        }
+        step_minutes(&controller, &clock, 5).await;
+        assert_eq!(
+            mon.lock().expect("lock").writes,
+            vec![(VcpCode::Brightness, 55)]
+        );
+
+        // Reconnecting asks again, so a monitor unlocked in its menu gets its warmth back.
+        mon.lock().expect("lock").colour_locked = false;
+        *backend.topology.lock().expect("lock") = "topo-2".to_owned();
+        step_minutes(&controller, &clock, 1).await;
+        assert_eq!(
+            mon.lock().expect("lock").values[&VcpCode::ColourPreset],
+            WritePolicy::USER_COLOUR_PRESET
+        );
+    }
+
+    #[tokio::test]
+    async fn colours_changed_by_hand_now_and_then_are_always_taken_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mon = make_monitor("DEL1234", r"\\.\DISPLAY1", 80, true);
+        let (controller, _, clock) = warm_controller(dir.path(), &mon);
+
+        controller.step_once().await;
+        for _ in 0..5 {
+            {
+                let mut state = mon.lock().expect("lock");
+                state.values.insert(VcpCode::ColourPreset, 0x05);
+                state.values.insert(VcpCode::BlueGain, 100);
+            }
+            step_minutes(&controller, &clock, 3).await;
+            assert_eq!(
+                mon.lock().expect("lock").values[&VcpCode::ColourPreset],
+                WritePolicy::USER_COLOUR_PRESET
+            );
+        }
+        assert_eq!(
+            controller.status().monitors[0].support,
+            MonitorSupport::BrightnessAndColour
         );
     }
 
