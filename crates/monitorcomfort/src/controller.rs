@@ -301,6 +301,7 @@ impl ComfortController {
         }
 
         state.cache.forget_user_presets();
+        state.last_written.clear();
         drop(state);
         self.request_apply();
     }
@@ -494,6 +495,10 @@ impl ComfortController {
         let plan = self.build_plan(state, now, &settings, location, &monitors);
         self.apply_plan_targets(state, &monitors, &plan, &settings, settling)
             .await;
+        // Applying colours can show that a monitor ignores them.
+        for monitor in &mut detected {
+            monitor.support = state.cache.support_of(&monitor.id);
+        }
 
         self.publish(ComfortStatus {
             state: ControllerState::Active,
@@ -1255,12 +1260,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_restore_and_resume_keeps_colour_support() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mon = make_monitor("DEL1234", r"\\.\DISPLAY1", 80, true);
+        let (controller, _, clock) = warm_controller(dir.path(), &mon);
+
+        // Losses don't count until the displays have settled.
+        step_minutes(&controller, &clock, 10).await;
+        for _ in 0..5 {
+            controller.restore_now().await;
+            step_minutes(&controller, &clock, 1).await;
+        }
+        assert_eq!(
+            controller.status().monitors[0].support,
+            MonitorSupport::BrightnessAndColour
+        );
+    }
+
+    #[tokio::test]
+    async fn monitor_in_its_user_preset_keeps_colour_when_gains_read_back_differently() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mon = make_monitor("DEL1234", r"\\.\DISPLAY1", 80, true);
+        let (controller, _, clock) = warm_controller(dir.path(), &mon);
+
+        step_minutes(&controller, &clock, 10).await;
+        for _ in 0..10 {
+            {
+                let mut state = mon.lock().expect("lock");
+                let rounded = state.values[&VcpCode::BlueGain] + 5;
+                state.values.insert(VcpCode::BlueGain, rounded);
+            }
+            step_minutes(&controller, &clock, 1).await;
+        }
+        assert_eq!(
+            controller.status().monitors[0].support,
+            MonitorSupport::BrightnessAndColour
+        );
+    }
+
+    #[tokio::test]
     async fn colours_changed_by_hand_now_and_then_are_always_taken_back() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mon = make_monitor("DEL1234", r"\\.\DISPLAY1", 80, true);
         let (controller, _, clock) = warm_controller(dir.path(), &mon);
 
-        controller.step_once().await;
+        step_minutes(&controller, &clock, 10).await;
         for _ in 0..5 {
             {
                 let mut state = mon.lock().expect("lock");

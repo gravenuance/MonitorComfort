@@ -566,7 +566,8 @@ impl MonitorSupportCache {
         }
     }
 
-    /// The monitor kept the colours written last, or reported its user preset.
+    /// The monitor kept the colours written last, or reported its user preset. The preset is proof enough,
+    /// because some monitors round gains or report them late.
     pub fn colours_held(&mut self, monitor_id: &str) {
         if let Some(entry) = self.entries.get_mut(&Self::key(monitor_id)) {
             entry.lost_colours = 0;
@@ -584,7 +585,6 @@ impl MonitorSupportCache {
         if entry.lost_colours < Self::MAX_LOST_COLOURS {
             return false;
         }
-        entry.lost_colours = 0;
         entry.support = MonitorSupport::BrightnessOnly;
         true
     }
