@@ -19,3 +19,10 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+---
+
+Note on compiled binaries: MonitorComfort's source code is licensed under the
+MIT License above. Pre-built binaries (and binaries compiled from source) link
+against Slint under the GNU General Public License v3.0 (GPL-3.0-only) and are
+therefore distributed under the terms of the GPLv3.

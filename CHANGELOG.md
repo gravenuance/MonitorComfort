@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Linux support targeting Ubuntu's default desktop (GNOME on Wayland, with X11 fallback): DDC/CI over `/dev/i2c-*` with DRM sysfs EDID identification, `StatusNotifierItem` tray icon, V4L2 webcam light meter, GeoClue2 location lookup, D-Bus sleep/display/idle integration, and XDG autostart. Full-screen dimming works on X11 and shows a clear notice on GNOME Wayland where foreign window state is unavailable.
+- Linux x86_64 release binary alongside the Windows x86_64 executable.
+
+### Changed
+- Rewrote MonitorComfort in Rust with a headless resident tray daemon and an on-demand Slint (`renderer-software` + AccessKit) settings process communicating over local IPC, shrinking the Windows executable from ~134 MB to ~9 MB and releasing all UI memory when Settings closes. See `docs/adr/0007-rewrite-in-rust-with-slint-and-linux-support.md`.
+- Existing `settings.json` (including v1/v2 migrations), `original-monitor-settings.json`, `ui-state.json`, environment variables (`MONITORCOMFORT_CACHE_DIR`, `MONITORCOMFORT_LOG_LEVEL`), and CLI flags remain compatible.
+- Source files remain MIT-licensed; compiled binaries linked with Slint are distributed under GPLv3.
+
 ## 0.6.2 — 2026-11-25
 
 ### Changed

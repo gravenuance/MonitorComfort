@@ -9,8 +9,133 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check tag matches Cargo.toml and CHANGELOG.md
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys, tomllib
+
+          with open("Cargo.toml", "rb") as f:
+              version = tomllib.load(f)["workspace"]["package"]["version"]
+
+          tag = os.environ["TAG"]
+          if tag != f"v{version}":
+              sys.exit(f"Tag {tag} does not match version {version} in Cargo.toml")
+
+          with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+              changelog = f.read()
+
+          if not re.search(rf"^## {re.escape(version)}( |$)", changelog, re.MULTILINE):
+              sys.exit(f"CHANGELOG.md has no section for {version}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+          PY
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: monitorcomfort-win-x64
+            bin_name: MonitorComfort.exe
+            asset_suffix: win-x64.exe
+          - os: ubuntu-latest
+            artifact: monitorcomfort-linux-x64
+            bin_name: MonitorComfort
+            asset_suffix: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libclang-dev \
+            libv4l-dev \
+            libdbus-1-dev \
+            libxkbcommon-dev \
+            libfontconfig1-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libwayland-dev
+
+      - name: Ensure pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --workspace --no-fail-fast
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package Windows artifact
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $asset = "MonitorComfort-$env:VERSION-$env:ASSET_SUFFIX"
+          Copy-Item "target/release/$env:BIN_NAME" "dist/$asset"
+          $hash = (Get-FileHash "dist/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $asset" | Out-File -FilePath "dist/$asset.sha256" -Encoding ascii -NoNewline
+          Write-Host "Checksum: $hash"
+
+      - name: Package Linux artifact
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
+        run: |
+          mkdir -p dist
+          asset="MonitorComfort-${VERSION}-${ASSET_SUFFIX}"
+          cp "target/release/${BIN_NAME}" "dist/${asset}"
+          chmod +x "dist/${asset}"
+          (cd dist && sha256sum "${asset}" > "${asset}.sha256")
+          cat "dist/${asset}.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+          if-no-files-found: error
+
   release:
-    runs-on: windows-latest
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
@@ -20,53 +145,42 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          global-json-file: global.json
-
-      - name: Check the tag matches the version
-        shell: pwsh
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          $version = (Select-Xml -Path Directory.Build.props -XPath '//Version').Node.InnerText
-          if ($env:TAG -ne "v$version") { throw "Tag $env:TAG does not match version $version in Directory.Build.props" }
-          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Build
-        run: dotnet build MonitorComfort.slnx -c Release
-
-      - name: Test
-        run: dotnet run --project tests/MonitorComfort.Tests -c Release --no-build
-
-      - name: Publish
-        shell: pwsh
-        run: |
-          dotnet publish src/MonitorComfort.App -c Release -o publish
-          New-Item -ItemType Directory -Path dist | Out-Null
-          $exe = "MonitorComfort-$env:VERSION-win-x64.exe"
-          Copy-Item publish/MonitorComfort.exe "dist/$exe"
-          $hash = (Get-FileHash "dist/$exe" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $exe" | Out-File -FilePath "dist/$exe.sha256" -Encoding ascii -NoNewline
-          "Checksum: $hash"
+          path: dist
+          merge-multiple: true
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/*.exe
+          subject-path: |
+            dist/MonitorComfort-*-win-x64.exe
+            dist/MonitorComfort-*-linux-x64
 
       - name: Extract release notes
-        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          $lines = Get-Content CHANGELOG.md
-          $start = [Array]::FindIndex($lines, [Predicate[string]] { param($l) $l -match "^## $([regex]::Escape($env:VERSION))( |$)" })
-          if ($start -lt 0) { throw "CHANGELOG.md has no section for $env:VERSION" }
-          $end = [Array]::FindIndex($lines, $start + 1, [Predicate[string]] { param($l) $l -match '^## ' })
-          if ($end -lt 0) { $end = $lines.Length }
-          $lines[($start + 1)..($end - 1)] -join "`n" | Out-File -FilePath notes.md -Encoding utf8
+          python3 - <<'PY'
+          import os, re, sys
 
-      - name: Create the release
-        shell: pwsh
+          version = os.environ["VERSION"]
+          with open("CHANGELOG.md", "r", encoding="utf-8") as f:
+              lines = f.read().splitlines()
+
+          header = re.compile(rf"^## {re.escape(version)}( |$)")
+          start = next((i for i, line in enumerate(lines) if header.match(line)), None)
+          if start is None:
+              sys.exit(f"CHANGELOG.md has no section for {version}")
+
+          end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+          notes = "\n".join(lines[start + 1 : end]).strip() + "\n"
+          with open("notes.md", "w", encoding="utf-8") as out:
+              out.write(notes)
+          PY
+
+      - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create $env:TAG (Get-ChildItem dist).FullName --title "MonitorComfort $env:VERSION" --notes-file notes.md --verify-tag
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: gh release create "$TAG" dist/* --title "MonitorComfort $VERSION" --notes-file notes.md --verify-tag
