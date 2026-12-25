@@ -1,3 +1,7 @@
+#[cfg(windows)]
+pub mod windows;
+
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -7,6 +11,8 @@ use monitorcomfort_core::monitors::{MonitorSupport, VcpCode};
 use monitorcomfort_core::solar::{GeoLocation, LocationLookupError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+
+use crate::controller::ComfortStatus;
 
 /// Stable monitor identifier and display name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +29,11 @@ pub trait MonitorHandle: Send + Sync {
     fn device_name(&self) -> &str;
     fn read_vcp(&self, code: VcpCode) -> Option<i32>;
     fn write_vcp(&self, code: VcpCode, value: i32) -> Result<(), String>;
+
+    /// Reads the raw DDC/CI capability string if supported by this monitor handle.
+    fn read_capabilities(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Platform backend for enumerating monitors and probing DDC/CI capabilities.
@@ -191,4 +202,45 @@ pub enum TrayEvent {
     Resume,
     RestoreOriginals,
     Quit,
+}
+
+/// Handle for updating or shutting down the native system tray icon.
+pub trait TrayController: Send + Sync {
+    fn update(&self, status: &ComfortStatus);
+    fn shutdown(&self);
+}
+
+/// Complete bundle of platform-specific hardware and OS integrations.
+pub struct PlatformBackends {
+    pub monitors: Arc<dyn MonitorBackend>,
+    pub fullscreen: Arc<dyn FullscreenBackend>,
+    pub display_events: Arc<dyn DisplayEventBackend>,
+    pub camera: Arc<dyn CameraMeterBackend>,
+    pub idle: Arc<dyn IdleBackend>,
+    pub location: Arc<dyn LocationBackend>,
+    pub autostart: Arc<dyn AutostartBackend>,
+}
+
+/// Creates the native platform backend bundle for the current OS.
+pub fn create_backends() -> PlatformBackends {
+    #[cfg(windows)]
+    {
+        windows::create_backends()
+    }
+    #[cfg(not(windows))]
+    {
+        compile_error!("Linux platform backends are implemented in Step 5");
+    }
+}
+
+/// Starts the native system tray icon for the current OS.
+pub fn start_tray() -> (Arc<dyn TrayController>, mpsc::UnboundedReceiver<TrayEvent>) {
+    #[cfg(windows)]
+    {
+        windows::start_tray()
+    }
+    #[cfg(not(windows))]
+    {
+        compile_error!("Linux tray backend is implemented in Step 5");
+    }
 }

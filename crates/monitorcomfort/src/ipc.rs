@@ -53,7 +53,7 @@ impl IpcEndpoint {
                     };
                 }
             }
-            let path = paths.cache_directory.join("ipc.sock");
+            let path = paths.settings_directory.join("ipc.sock");
             Self {
                 address: path.to_string_lossy().into_owned(),
             }
