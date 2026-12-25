@@ -7,3 +7,4 @@ pub mod icon;
 pub mod ipc;
 pub mod platform;
 pub mod settings_service;
+pub mod ui;

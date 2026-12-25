@@ -1,0 +1,1373 @@
+import { ScrollView, ComboBox, LineEdit, ProgressIndicator, Palette } from "std-widgets.slint";
+
+export struct MonitorRowData {
+    id: string,
+    name: string,
+    support-text: string,
+    is-adjustable: bool,
+    enabled: bool,
+    brightness-offset: int,
+    offset-text: string,
+}
+
+global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+
+    // Amber-on-graphite dark + warm-paper light palette (WCAG 2.1 AA verified).
+    out property <color> page-bg: dark ? #14161A : #F4F1EC;
+    out property <color> nav-bg: dark ? #17191E : #ECE8E1;
+    out property <color> nav-hover: dark ? #26282C : #DDDAD4;
+    out property <color> nav-selected: dark ? #382F23 : #E1D4C2;
+    out property <color> nav-pressed: dark ? #303237 : #D3D0CA;
+    out property <color> card-bg: dark ? #1B1E24 : #FFFFFF;
+    out property <color> card-border: dark ? #2C3038 : #D9D3C9;
+    out property <color> input-border: dark ? #6B7280 : #8A8478;
+    out property <color> ink: dark ? #E8EAED : #1C1E22;
+    out property <color> subtle: dark ? #868FA0 : #5A6270;
+    out property <color> accent: dark ? #E8A33D : #9A5B00;
+    out property <color> accent-ink: dark ? #14161A : #FFFFFF;
+    out property <color> good: dark ? #5FB88A : #2E7D55;
+    out property <color> track-bg: dark ? #2D323C : #D4CEC4;
+    out property <color> notice-bg: dark ? #2B251B : #FBF3E6;
+    out property <color> notice-border: dark ? #7D5B26 : #C79348;
+}
+
+component Card inherits Rectangle {
+    background: Theme.card-bg;
+    border-color: Theme.card-border;
+    border-width: 1px;
+    border-radius: 8px;
+}
+
+component SectionCaption inherits Text {
+    color: Theme.subtle;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.8px;
+}
+
+component NoticeBanner inherits Rectangle {
+    in property <string> message;
+    background: Theme.notice-bg;
+    border-color: Theme.notice-border;
+    border-width: 1px;
+    border-radius: 6px;
+
+    HorizontalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        Rectangle {
+            width: 3px;
+            border-radius: 2px;
+            background: Theme.accent;
+        }
+
+        Text {
+            text: root.message;
+            color: Theme.ink;
+            font-size: 12px;
+            wrap: word-wrap;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+component ComfortButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> compact: false;
+    callback clicked();
+
+    height: root.compact ? 30px : 32px;
+    min-width: root.compact ? 30px : 0px;
+    border-radius: 6px;
+    border-width: focus-scope.has-focus ? 2px : 1px;
+    border-color: focus-scope.has-focus ? Theme.accent : Theme.input-border;
+    background: !root.enabled
+        ? Theme.card-bg
+        : touch.pressed
+            ? Theme.nav-pressed
+            : touch.has-hover
+                ? Theme.nav-hover
+                : Theme.card-bg;
+    opacity: root.enabled ? 1.0 : 0.55;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+
+    focus-scope := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.compact ? 8px : 12px;
+        padding-right: root.compact ? 8px : 12px;
+        alignment: center;
+
+        Text {
+            text: root.text;
+            color: Theme.ink;
+            font-size: 13px;
+            font-weight: 500;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            focus-scope.focus();
+            root.clicked();
+        }
+    }
+}
+
+component ComfortSwitch inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback toggled(bool);
+
+    width: 42px;
+    height: 22px;
+    border-radius: 11px;
+    background: root.checked ? Theme.accent : Theme.track-bg;
+    border-width: focus-scope.has-focus ? 2px : 1px;
+    border-color: focus-scope.has-focus
+        ? Theme.ink
+        : root.checked
+            ? Theme.accent
+            : Theme.input-border;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+
+    focus-scope := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (root.enabled && (event.text == Key.Return || event.text == " ")) {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        y: (parent.height - self.height) / 2;
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        background: root.checked ? Theme.accent-ink : Theme.ink;
+        animate x { duration: 100ms; easing: ease-out; }
+    }
+
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            focus-scope.focus();
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+component ComfortSlider inherits Rectangle {
+    in property <int> minimum: 0;
+    in property <int> maximum: 100;
+    in property <int> step: 1;
+    in-out property <int> value: 0;
+    in property <bool> enabled: true;
+    in property <string> label;
+    in property <string> value-text: "";
+    callback changed(int);
+
+    height: 28px;
+    horizontal-stretch: 1;
+    opacity: root.enabled ? 1.0 : 0.45;
+
+    property <float> span: max(1, root.maximum - root.minimum);
+    property <float> ratio: clamp((root.value - root.minimum) / span, 0.0, 1.0);
+
+    function set-clamped(next: int) {
+        let clamped = clamp(next, root.minimum, root.maximum);
+        let steps = Math.round((clamped - root.minimum) / max(1, root.step));
+        let snapped = clamp(root.minimum + steps * max(1, root.step), root.minimum, root.maximum);
+        if (snapped != root.value) {
+            root.value = snapped;
+            root.changed(snapped);
+        }
+    }
+
+    function update-from-x(px-x: length) {
+        let usable = max(1px, root.width - 16px);
+        let frac = clamp((px-x - 8px) / usable, 0.0, 1.0);
+        let raw = Math.round(root.minimum + frac * root.span);
+        root.set-clamped(raw);
+    }
+
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: root.value-text != "" ? root.value-text : "\{root.value}";
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+    accessible-enabled: root.enabled;
+    accessible-action-increment => {
+        if (root.enabled) {
+            root.set-clamped(root.value + root.step);
+        }
+    }
+    accessible-action-decrement => {
+        if (root.enabled) {
+            root.set-clamped(root.value - root.step);
+        }
+    }
+
+    focus-scope := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (!root.enabled) {
+                return reject;
+            }
+            if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+                root.set-clamped(root.value + root.step);
+                return accept;
+            }
+            if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+                root.set-clamped(root.value - root.step);
+                return accept;
+            }
+            if (event.text == Key.PageUp) {
+                root.set-clamped(root.value + root.step * 5);
+                return accept;
+            }
+            if (event.text == Key.PageDown) {
+                root.set-clamped(root.value - root.step * 5);
+                return accept;
+            }
+            if (event.text == Key.Home) {
+                root.set-clamped(root.minimum);
+                return accept;
+            }
+            if (event.text == Key.End) {
+                root.set-clamped(root.maximum);
+                return accept;
+            }
+            reject
+        }
+    }
+
+    // Focus outline
+    Rectangle {
+        visible: focus-scope.has-focus;
+        border-color: Theme.accent;
+        border-width: 1px;
+        border-radius: 6px;
+    }
+
+    // Inactive track
+    Rectangle {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        width: max(0px, parent.width - 16px);
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.track-bg;
+    }
+
+    // Active filled track
+    Rectangle {
+        x: 8px;
+        y: (parent.height - self.height) / 2;
+        width: max(0px, (parent.width - 16px) * root.ratio);
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+
+    // Thumb
+    Rectangle {
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        y: (parent.height - self.height) / 2;
+        x: (parent.width - self.width) * root.ratio;
+        background: Theme.accent;
+        border-width: 2px;
+        border-color: Theme.card-bg;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                focus-scope.focus();
+                root.update-from-x(self.mouse-x);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.update-from-x(self.mouse-x);
+            }
+        }
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> title;
+    in property <string> icon-path;
+    in property <bool> selected;
+    callback activated();
+
+    height: 36px;
+    border-radius: 6px;
+    background: root.selected
+        ? Theme.nav-selected
+        : touch.pressed
+            ? Theme.nav-pressed
+            : touch.has-hover
+                ? Theme.nav-hover
+                : transparent;
+    border-width: focus-scope.has-focus ? 1px : 0px;
+    border-color: Theme.accent;
+
+    accessible-role: tab;
+    accessible-label: root.title;
+    accessible-item-selected: root.selected;
+    accessible-action-default => {
+        root.activated();
+    }
+
+    focus-scope := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.activated();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    // Active left indicator bar
+    Rectangle {
+        visible: root.selected;
+        x: 2px;
+        y: 8px;
+        width: 3px;
+        height: parent.height - 16px;
+        border-radius: 2px;
+        background: Theme.accent;
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 10px;
+        alignment: start;
+
+        Rectangle {
+            width: 16px;
+            height: 16px;
+            y: (parent.height - self.height) / 2;
+
+            Path {
+                width: 16px;
+                height: 16px;
+                viewbox-width: 24;
+                viewbox-height: 24;
+                stroke: root.selected ? Theme.accent : Theme.subtle;
+                stroke-width: 2px;
+                fill: transparent;
+                commands: root.icon-path;
+            }
+        }
+
+        Text {
+            text: root.title;
+            color: root.selected ? Theme.ink : Theme.subtle;
+            font-size: 13px;
+            font-weight: root.selected ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            focus-scope.focus();
+            root.activated();
+        }
+    }
+}
+
+component ProfileRow inherits VerticalLayout {
+    in property <string> name;
+    in-out property <int> brightness;
+    in-out property <int> warmth-step; // 0 = 6500K (cool), 45 = 2000K (warm)
+    in property <int> kelvin;
+    in property <color> swatch-color;
+    callback brightness-changed(int);
+    callback warmth-changed(int);
+
+    spacing: 4px;
+
+    HorizontalLayout {
+        spacing: 10px;
+
+        Text {
+            width: 66px;
+            text: root.name;
+            color: Theme.ink;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+
+        Text {
+            width: 68px;
+            text: "Brightness";
+            color: Theme.subtle;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        ComfortSlider {
+            minimum: 0;
+            maximum: 100;
+            step: 1;
+            value <=> root.brightness;
+            label: "\{root.name} brightness";
+            value-text: "\{root.brightness}%";
+            changed(v) => { root.brightness-changed(v); }
+        }
+
+        Text {
+            width: 66px;
+            text: "\{root.brightness}%";
+            color: Theme.ink;
+            font-size: 12px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+
+        Rectangle {
+            width: 66px;
+        }
+
+        Text {
+            width: 68px;
+            text: "Warmth";
+            color: Theme.subtle;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        ComfortSlider {
+            minimum: 0;
+            maximum: 45;
+            step: 1;
+            value <=> root.warmth-step;
+            label: "\{root.name} colour temperature";
+            value-text: "\{root.kelvin}K";
+            changed(v) => { root.warmth-changed(v); }
+        }
+
+        HorizontalLayout {
+            width: 66px;
+            spacing: 6px;
+            alignment: end;
+
+            Rectangle {
+                width: 12px;
+                height: 12px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 3px;
+                background: root.swatch-color;
+                border-width: 1px;
+                border-color: Theme.card-border;
+            }
+
+            Text {
+                text: "\{root.kelvin}K";
+                color: Theme.ink;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+component TimeInputRow inherits HorizontalLayout {
+    in property <string> label;
+    in-out property <string> text;
+    callback edited(string);
+    callback stepped(int);
+
+    spacing: 8px;
+
+    Text {
+        width: 112px;
+        text: root.label;
+        color: Theme.subtle;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+
+    LineEdit {
+        width: 96px;
+        text <=> root.text;
+        placeholder-text: "22:30";
+        horizontal-alignment: center;
+        accessible-label: root.label;
+        edited(val) => { root.edited(val); }
+        accepted(val) => { root.edited(val); }
+    }
+
+    ComfortButton {
+        text: "−";
+        compact: true;
+        accessible-label: "Earlier \{root.label}";
+        clicked => { root.stepped(-5); }
+    }
+
+    ComfortButton {
+        text: "+";
+        compact: true;
+        accessible-label: "Later \{root.label}";
+        clicked => { root.stepped(5); }
+    }
+
+    Rectangle { horizontal-stretch: 1; }
+}
+
+export component SettingsWindow inherits Window {
+    title: "MonitorComfort";
+    preferred-width: 680px;
+    preferred-height: 640px;
+    min-width: 620px;
+    min-height: 520px;
+    background: Theme.page-bg;
+    icon: root.window-icon;
+
+    in property <image> window-icon;
+
+    // Navigation & status bar
+    in-out property <int> selected-page: 0;
+    in property <string> status-text: "Starting…";
+    in property <bool> status-active: false;
+    in property <bool> status-attention: false;
+    in property <bool> is-paused: false;
+    in property <string> pause-label: root.is-paused ? "Resume" : "Pause for 1 hour";
+
+    // General
+    in property <string> autostart-label: "Start with Windows";
+    in-out property <bool> start-with-windows: true;
+
+    // Profiles
+    in-out property <int> day-brightness: 60;
+    in-out property <int> day-warmth-step: 0;
+    in property <int> day-kelvin: 6500;
+    in property <color> day-swatch: #FFFFFF;
+
+    in-out property <int> evening-brightness: 35;
+    in-out property <int> evening-warmth-step: 20;
+    in property <int> evening-kelvin: 4500;
+    in property <color> evening-swatch: #FFDDBB;
+
+    in-out property <int> night-brightness: 15;
+    in-out property <int> night-warmth-step: 31;
+    in property <int> night-kelvin: 3400;
+    in property <color> night-swatch: #FFC184;
+
+    // Monitors
+    in property <[MonitorRowData]> monitors: [];
+    in property <string> ddc-notice: "";
+
+    // Schedule
+    in property <bool> location-busy: false;
+    in property <string> location-message: "";
+    in property <string> sun-times: "";
+    in-out property <string> latitude-text: "";
+    in-out property <string> longitude-text: "";
+    in-out property <string> night-start-text: "22:30";
+    in-out property <string> night-end-text: "07:00";
+
+    // Room lights
+    in-out property <bool> room-light-enabled: true;
+    in-out property <string> lights-on-text: "16:00";
+    in-out property <string> lights-off-text: "23:00";
+    in-out property <bool> light-curve: false;
+    in-out property <int> light-colour-index: 1;
+    in-out property <int> light-level-index: 1;
+
+    // Camera
+    in-out property <bool> camera-enabled: false;
+    in property <bool> has-camera-choice: false;
+    in property <[string]> camera-names: [];
+    in-out property <int> selected-camera-index: -1;
+    in property <string> calibration-summary: "Not calibrated yet";
+    in property <string> camera-status: "";
+    in property <bool> camera-busy: false;
+    in property <bool> calibrating: false;
+    in-out property <int> comfortable-brightness: 60;
+
+    // Full-screen
+    in-out property <bool> dim-other-monitors: true;
+    in-out property <int> other-monitor-percent: 20;
+    in property <string> fullscreen-notice: "";
+
+    // Callbacks to Rust
+    callback close-requested();
+    callback toggle-pause();
+    callback page-selected(int);
+    callback start-with-windows-toggled(bool);
+    callback profile-brightness-changed(int, int); // (0=day,1=evening,2=night, value)
+    callback profile-warmth-changed(int, int);     // (0=day,1=evening,2=night, step 0..45)
+    callback monitor-enabled-changed(int, bool);
+    callback monitor-offset-changed(int, int);
+    callback use-my-location();
+    callback coordinates-edited(string, string);
+    callback time-edited(int, string); // (0=night_start,1=night_end,2=lights_on,3=lights_off)
+    callback time-stepped(int, int);   // (field, delta_minutes)
+    callback room-light-enabled-toggled(bool);
+    callback light-curve-toggled(bool);
+    callback light-colour-changed(int);
+    callback light-level-changed(int);
+    callback camera-enabled-toggled(bool);
+    callback camera-selected(int);
+    callback comfortable-brightness-changed(int);
+    callback calibrate-bright();
+    callback calibrate-dim();
+    callback measure-now();
+    callback cancel-calibration();
+    callback dim-other-monitors-toggled(bool);
+    callback other-monitor-percent-changed(int);
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close-requested();
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            width: 100%;
+            height: 100%;
+            spacing: 0px;
+
+            // Top live status bar
+            Rectangle {
+                height: 50px;
+                background: Theme.nav-bg;
+
+                HorizontalLayout {
+                    padding-left: 16px;
+                    padding-right: 16px;
+                    spacing: 10px;
+                    alignment: stretch;
+
+                    Rectangle {
+                        width: 8px;
+                        height: 8px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 4px;
+                        background: root.status-active
+                            ? Theme.good
+                            : root.status-attention
+                                ? Theme.accent
+                                : Theme.subtle;
+                    }
+
+                    Text {
+                        text: root.status-text;
+                        color: root.status-attention ? Theme.accent : Theme.ink;
+                        font-size: 13px;
+                        font-weight: 500;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                        accessible-role: text;
+                        accessible-label: "Status: \{root.status-text}";
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        ComfortButton {
+                            text: root.pause-label;
+                            clicked => { root.toggle-pause(); }
+                        }
+                    }
+                }
+
+                // Bottom hairline
+                Rectangle {
+                    y: parent.height - 1px;
+                    width: parent.width;
+                    height: 1px;
+                    background: Theme.card-border;
+                }
+            }
+
+            // Main body: sidebar nav + scrollable page host
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 0px;
+
+                // Sidebar navigation
+                Rectangle {
+                    width: 168px;
+                    background: Theme.nav-bg;
+                    accessible-role: tab-list;
+                    accessible-label: "Settings pages";
+
+                    VerticalLayout {
+                        padding: 8px;
+                        spacing: 2px;
+                        alignment: start;
+
+                        NavItem {
+                            title: "General";
+                            selected: root.selected-page == 0;
+                            icon-path: "M4 7 H20 M4 12 H20 M4 17 H20 M8 5 V9 M16 10 V14 M11 15 V19";
+                            activated => { root.selected-page = 0; root.page-selected(0); }
+                        }
+                        NavItem {
+                            title: "Profiles";
+                            selected: root.selected-page == 1;
+                            icon-path: "M12 8 A4 4 0 1 0 12 16 A4 4 0 1 0 12 8 M12 2 V5 M12 19 V22 M2 12 H5 M19 12 H22 M5 5 L7 7 M17 17 L19 19 M19 5 L17 7 M7 17 L5 19";
+                            activated => { root.selected-page = 1; root.page-selected(1); }
+                        }
+                        NavItem {
+                            title: "Monitors";
+                            selected: root.selected-page == 2;
+                            icon-path: "M3 5 H21 V16 H3 Z M9 20 H15 M12 16 V20";
+                            activated => { root.selected-page = 2; root.page-selected(2); }
+                        }
+                        NavItem {
+                            title: "Schedule";
+                            selected: root.selected-page == 3;
+                            icon-path: "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 M12 7 V12 L15 14";
+                            activated => { root.selected-page = 3; root.page-selected(3); }
+                        }
+                        NavItem {
+                            title: "Room lights";
+                            selected: root.selected-page == 4;
+                            icon-path: "M9 18 H15 M10 21 H14 M9 15 C7 13 6 11 6 9 A6 6 0 1 1 18 9 C18 11 17 13 15 15 Z";
+                            activated => { root.selected-page = 4; root.page-selected(4); }
+                        }
+                        NavItem {
+                            title: "Camera";
+                            selected: root.selected-page == 5;
+                            icon-path: "M3 8 H7 L9 5 H15 L17 8 H21 V19 H3 Z M12 10 A3.5 3.5 0 1 0 12 17 A3.5 3.5 0 1 0 12 10";
+                            activated => { root.selected-page = 5; root.page-selected(5); }
+                        }
+                        NavItem {
+                            title: "Full-screen";
+                            selected: root.selected-page == 6;
+                            icon-path: "M4 9 V4 H9 M15 4 H20 V9 M20 15 V20 H15 M9 20 H4 V15";
+                            activated => { root.selected-page = 6; root.page-selected(6); }
+                        }
+                    }
+
+                    // Right hairline
+                    Rectangle {
+                        x: parent.width - 1px;
+                        width: 1px;
+                        height: parent.height;
+                        background: Theme.card-border;
+                    }
+                }
+
+                // Active page content
+                ScrollView {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    accessible-role: tab-panel;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 12px;
+                        alignment: start;
+
+                        // Page 0: General
+                        if root.selected-page == 0 : Card {
+                            HorizontalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+
+                                Text {
+                                    text: root.autostart-label;
+                                    color: Theme.ink;
+                                    font-size: 14px;
+                                    font-weight: 500;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+
+                                ComfortSwitch {
+                                    checked <=> root.start-with-windows;
+                                    label: root.autostart-label;
+                                    toggled(v) => { root.start-with-windows-toggled(v); }
+                                }
+                            }
+                        }
+
+                        // Page 1: Profiles
+                        if root.selected-page == 1 : Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 14px;
+
+                                SectionCaption { text: "PROFILES"; }
+
+                                ProfileRow {
+                                    name: "Day";
+                                    brightness <=> root.day-brightness;
+                                    warmth-step <=> root.day-warmth-step;
+                                    kelvin: root.day-kelvin;
+                                    swatch-color: root.day-swatch;
+                                    brightness-changed(v) => { root.profile-brightness-changed(0, v); }
+                                    warmth-changed(v) => { root.profile-warmth-changed(0, v); }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.card-border; }
+
+                                ProfileRow {
+                                    name: "Evening";
+                                    brightness <=> root.evening-brightness;
+                                    warmth-step <=> root.evening-warmth-step;
+                                    kelvin: root.evening-kelvin;
+                                    swatch-color: root.evening-swatch;
+                                    brightness-changed(v) => { root.profile-brightness-changed(1, v); }
+                                    warmth-changed(v) => { root.profile-warmth-changed(1, v); }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.card-border; }
+
+                                ProfileRow {
+                                    name: "Night";
+                                    brightness <=> root.night-brightness;
+                                    warmth-step <=> root.night-warmth-step;
+                                    kelvin: root.night-kelvin;
+                                    swatch-color: root.night-swatch;
+                                    brightness-changed(v) => { root.profile-brightness-changed(2, v); }
+                                    warmth-changed(v) => { root.profile-warmth-changed(2, v); }
+                                }
+                            }
+                        }
+
+                        // Page 2: Monitors
+                        if root.selected-page == 2 : VerticalLayout {
+                            spacing: 12px;
+
+                            if root.ddc-notice != "" : NoticeBanner {
+                                message: root.ddc-notice;
+                            }
+
+                            Card {
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 12px;
+
+                                    SectionCaption { text: "MONITORS"; }
+
+                                    if root.monitors.length == 0 : Text {
+                                        text: "No monitors detected yet";
+                                        color: Theme.subtle;
+                                        font-size: 13px;
+                                    }
+
+                                    for monitor[idx] in root.monitors : VerticalLayout {
+                                        spacing: 4px;
+
+                                        HorizontalLayout {
+                                            spacing: 12px;
+
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                horizontal-stretch: 1;
+
+                                                Text {
+                                                    text: monitor.name;
+                                                    color: Theme.ink;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    overflow: elide;
+                                                }
+
+                                                Text {
+                                                    text: monitor.support-text;
+                                                    color: Theme.subtle;
+                                                    font-size: 12px;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
+
+                                            VerticalLayout {
+                                                alignment: center;
+                                                ComfortSwitch {
+                                                    checked: monitor.enabled;
+                                                    enabled: monitor.is-adjustable;
+                                                    label: "Adjust \{monitor.name}";
+                                                    toggled(v) => { root.monitor-enabled-changed(idx, v); }
+                                                }
+                                            }
+                                        }
+
+                                        if monitor.is-adjustable && monitor.enabled : HorizontalLayout {
+                                            spacing: 10px;
+                                            padding-top: 4px;
+
+                                            Text {
+                                                text: "Brightness offset";
+                                                color: Theme.subtle;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                            }
+
+                                            ComfortSlider {
+                                                minimum: -50;
+                                                maximum: 50;
+                                                step: 1;
+                                                value: monitor.brightness-offset;
+                                                label: "\{monitor.name} brightness offset";
+                                                value-text: monitor.offset-text;
+                                                changed(v) => { root.monitor-offset-changed(idx, v); }
+                                            }
+
+                                            Text {
+                                                width: 44px;
+                                                text: monitor.offset-text;
+                                                color: Theme.ink;
+                                                font-size: 12px;
+                                                horizontal-alignment: right;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Page 3: Schedule
+                        if root.selected-page == 3 : Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+
+                                SectionCaption { text: "SCHEDULE"; }
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+
+                                    ComfortButton {
+                                        text: "Use my location";
+                                        enabled: !root.location-busy;
+                                        clicked => { root.use-my-location(); }
+                                    }
+
+                                    Text {
+                                        text: root.location-message != "" ? root.location-message : root.sun-times;
+                                        color: Theme.subtle;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                        horizontal-stretch: 1;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: 10px;
+
+                                    Text {
+                                        width: 68px;
+                                        text: "Latitude";
+                                        color: Theme.subtle;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        text <=> root.latitude-text;
+                                        placeholder-text: "59.33";
+                                        accessible-label: "Latitude";
+                                        edited(val) => { root.coordinates-edited(val, root.longitude-text); }
+                                        accepted(val) => { root.coordinates-edited(val, root.longitude-text); }
+                                    }
+
+                                    Text {
+                                        width: 72px;
+                                        text: "Longitude";
+                                        color: Theme.subtle;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                    }
+
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        text <=> root.longitude-text;
+                                        placeholder-text: "18.07";
+                                        accessible-label: "Longitude";
+                                        edited(val) => { root.coordinates-edited(root.latitude-text, val); }
+                                        accepted(val) => { root.coordinates-edited(root.latitude-text, val); }
+                                    }
+                                }
+
+                                TimeInputRow {
+                                    label: "Night starts";
+                                    text <=> root.night-start-text;
+                                    edited(val) => { root.time-edited(0, val); }
+                                    stepped(d) => { root.time-stepped(0, d); }
+                                }
+
+                                TimeInputRow {
+                                    label: "Night ends";
+                                    text <=> root.night-end-text;
+                                    edited(val) => { root.time-edited(1, val); }
+                                    stepped(d) => { root.time-stepped(1, d); }
+                                }
+                            }
+                        }
+
+                        // Page 4: Room lights
+                        if root.selected-page == 4 : Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+
+                                    SectionCaption {
+                                        text: "ROOM LIGHTS";
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    ComfortSwitch {
+                                        checked <=> root.room-light-enabled;
+                                        label: "Room lights";
+                                        toggled(v) => { root.room-light-enabled-toggled(v); }
+                                    }
+                                }
+
+                                if root.room-light-enabled : VerticalLayout {
+                                    spacing: 12px;
+
+                                    TimeInputRow {
+                                        label: "On at";
+                                        text <=> root.lights-on-text;
+                                        edited(val) => { root.time-edited(2, val); }
+                                        stepped(d) => { root.time-stepped(2, d); }
+                                    }
+
+                                    TimeInputRow {
+                                        label: "Off at";
+                                        text <=> root.lights-off-text;
+                                        edited(val) => { root.time-edited(3, val); }
+                                        stepped(d) => { root.time-stepped(3, d); }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+
+                                        Text {
+                                            text: "Brightness curve";
+                                            color: Theme.subtle;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                        }
+
+                                        ComfortSwitch {
+                                            checked <=> root.light-curve;
+                                            label: "Brightness curve";
+                                            toggled(v) => { root.light-curve-toggled(v); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+
+                                        Text {
+                                            width: 112px;
+                                            text: "Colour";
+                                            color: Theme.subtle;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: ["Warm white (2700K)", "Neutral white (4000K)", "Daylight (6500K)"];
+                                            current-index <=> root.light-colour-index;
+                                            accessible-label: "Light colour";
+                                            selected => { root.light-colour-changed(self.current-index); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+
+                                        Text {
+                                            width: 112px;
+                                            text: "Level";
+                                            color: Theme.subtle;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: ["Dim", "Normal", "Bright"];
+                                            current-index <=> root.light-level-index;
+                                            accessible-label: "Light level";
+                                            selected => { root.light-level-changed(self.current-index); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Page 5: Camera
+                        if root.selected-page == 5 : Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                spacing: 12px;
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+
+                                    SectionCaption {
+                                        text: "CAMERA LIGHT METER";
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    ComfortSwitch {
+                                        checked <=> root.camera-enabled;
+                                        label: "Camera light meter";
+                                        toggled(v) => { root.camera-enabled-toggled(v); }
+                                    }
+                                }
+
+                                if root.camera-enabled : VerticalLayout {
+                                    spacing: 12px;
+
+                                    if root.has-camera-choice : HorizontalLayout {
+                                        spacing: 12px;
+
+                                        Text {
+                                            width: 112px;
+                                            text: "Camera";
+                                            color: Theme.subtle;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        ComboBox {
+                                            horizontal-stretch: 1;
+                                            model: root.camera-names;
+                                            current-index <=> root.selected-camera-index;
+                                            enabled: !root.camera-busy;
+                                            accessible-label: "Camera";
+                                            selected => { root.camera-selected(self.current-index); }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: root.calibration-summary;
+                                        color: Theme.subtle;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        accessible-label: "Calibration: \{root.calibration-summary}";
+                                    }
+
+                                    if root.camera-status != "" : Text {
+                                        text: root.camera-status;
+                                        color: Theme.subtle;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        accessible-label: "Camera status: \{root.camera-status}";
+                                    }
+
+                                    if root.camera-busy : ProgressIndicator {
+                                        indeterminate: true;
+                                        height: 6px;
+                                        accessible-label: "Measuring";
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 10px;
+
+                                        Text {
+                                            text: "Comfortable now";
+                                            color: Theme.subtle;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        ComfortSlider {
+                                            minimum: 5;
+                                            maximum: 100;
+                                            step: 1;
+                                            value <=> root.comfortable-brightness;
+                                            label: "Comfortable brightness in the current light";
+                                            value-text: "\{root.comfortable-brightness}%";
+                                            changed(v) => { root.comfortable-brightness-changed(v); }
+                                        }
+
+                                        Text {
+                                            width: 44px;
+                                            text: "\{root.comfortable-brightness}%";
+                                            color: Theme.ink;
+                                            font-size: 12px;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+
+                                        ComfortButton {
+                                            text: "Save for bright room";
+                                            enabled: !root.camera-busy;
+                                            clicked => { root.calibrate-bright(); }
+                                        }
+
+                                        ComfortButton {
+                                            text: "Save for dim room";
+                                            enabled: !root.camera-busy;
+                                            clicked => { root.calibrate-dim(); }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+
+                                        if !root.calibrating : ComfortButton {
+                                            text: "Measure now";
+                                            enabled: !root.camera-busy;
+                                            clicked => { root.measure-now(); }
+                                        }
+
+                                        if root.calibrating : ComfortButton {
+                                            text: "Cancel calibration";
+                                            clicked => { root.cancel-calibration(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Page 6: Full-screen
+                        if root.selected-page == 6 : VerticalLayout {
+                            spacing: 12px;
+
+                            if root.fullscreen-notice != "" : NoticeBanner {
+                                message: root.fullscreen-notice;
+                            }
+
+                            Card {
+                                VerticalLayout {
+                                    padding: 14px;
+                                    spacing: 12px;
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+
+                                        SectionCaption {
+                                            text: "DIM OTHER MONITORS IN FULL-SCREEN";
+                                            vertical-alignment: center;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                        }
+
+                                        ComfortSwitch {
+                                            checked <=> root.dim-other-monitors;
+                                            label: "Dim other monitors in full-screen";
+                                            toggled(v) => { root.dim-other-monitors-toggled(v); }
+                                        }
+                                    }
+
+                                    if root.dim-other-monitors : HorizontalLayout {
+                                        spacing: 10px;
+
+                                        Text {
+                                            text: "Brightness";
+                                            color: Theme.subtle;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        ComfortSlider {
+                                            minimum: 0;
+                                            maximum: 100;
+                                            step: 5;
+                                            value <=> root.other-monitor-percent;
+                                            label: "Other monitors' brightness during full-screen";
+                                            value-text: "\{root.other-monitor-percent}%";
+                                            changed(v) => { root.other-monitor-percent-changed(v); }
+                                        }
+
+                                        Text {
+                                            width: 44px;
+                                            text: "\{root.other-monitor-percent}%";
+                                            color: Theme.ink;
+                                            font-size: 12px;
+                                            horizontal-alignment: right;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

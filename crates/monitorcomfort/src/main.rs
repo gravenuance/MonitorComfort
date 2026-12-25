@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use monitorcomfort::cli::{self, CliCommand, EXIT_FAILURE, EXIT_SUCCESS};
 use monitorcomfort::daemon::DaemonHost;
 use monitorcomfort::diagnostics::{self, APP_VERSION, LOG_LEVEL_VAR, SingleInstanceGuard};
-use monitorcomfort::ipc::{IpcClient, IpcEndpoint, IpcRequest};
 use monitorcomfort::platform;
+use monitorcomfort::ui;
 use monitorcomfort_core::storage::StorageLocations;
 use tracing::{error, info, warn};
 
@@ -139,37 +139,7 @@ fn run_host_command(command: CliCommand, paths: StorageLocations) -> i32 {
 }
 
 fn run_settings_command(paths: &StorageLocations) -> i32 {
-    let endpoint = IpcEndpoint::for_storage(paths);
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            error!(error = %err, "Could not start settings runtime");
-            return EXIT_FAILURE;
-        }
-    };
-
-    // Step 6 replaces this probe with the Slint settings window bound to `IpcClient`.
-    runtime.block_on(async move {
-        match IpcClient::connect(&endpoint).await {
-            Ok(mut client) => match client.request(IpcRequest::Ping).await {
-                Ok(_) => {
-                    info!("Connected to MonitorComfort daemon over IPC (Slint UI wired in Step 6)");
-                    EXIT_SUCCESS
-                }
-                Err(err) => {
-                    error!(error = %err, "IPC ping to MonitorComfort daemon failed");
-                    EXIT_FAILURE
-                }
-            },
-            Err(err) => {
-                warn!(error = %err, "MonitorComfort daemon is not running");
-                EXIT_FAILURE
-            }
-        }
-    })
+    ui::run_settings_window(paths)
 }
 
 /// Reattaches stdout/stderr to the parent terminal on Windows release builds (`windows_subsystem = "windows"`).

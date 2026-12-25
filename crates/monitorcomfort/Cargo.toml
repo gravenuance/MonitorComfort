@@ -12,7 +12,6 @@ name = "MonitorComfort"
 path = "src/main.rs"
 
 [dependencies]
-anyhow = { workspace = true }
 chrono = { workspace = true }
 monitorcomfort-core = { path = "../monitorcomfort-core" }
 serde = { workspace = true }
@@ -55,6 +54,9 @@ libc = { workspace = true }
 v4l = { workspace = true }
 x11rb = { workspace = true }
 zbus = { workspace = true }
+
+[build-dependencies]
+slint-build = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
