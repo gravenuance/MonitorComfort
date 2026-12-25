@@ -48,6 +48,7 @@ windows = { workspace = true, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-core = { workspace = true }
 i2cdev = { workspace = true }
 ksni = { workspace = true }
 libc = { workspace = true }

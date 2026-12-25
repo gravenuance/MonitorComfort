@@ -2482,6 +2482,7 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "futures-core",
  "i2cdev",
  "ksni",
  "libc",

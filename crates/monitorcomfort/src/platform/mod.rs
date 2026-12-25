@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+pub mod linux;
+pub mod linux_protocol;
 #[cfg(windows)]
 pub mod windows;
 
@@ -227,9 +230,13 @@ pub fn create_backends() -> PlatformBackends {
     {
         windows::create_backends()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        compile_error!("Linux platform backends are implemented in Step 5");
+        linux::create_backends()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        compile_error!("MonitorComfort supports Windows and Linux");
     }
 }
 
@@ -239,8 +246,12 @@ pub fn start_tray() -> (Arc<dyn TrayController>, mpsc::UnboundedReceiver<TrayEve
     {
         windows::start_tray()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        compile_error!("Linux tray backend is implemented in Step 5");
+        linux::start_tray()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        compile_error!("MonitorComfort supports Windows and Linux");
     }
 }
