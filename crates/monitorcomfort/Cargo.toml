@@ -59,6 +59,7 @@ zbus = { workspace = true }
 slint-build = { workspace = true }
 
 [dev-dependencies]
+i-slint-backend-testing = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]
