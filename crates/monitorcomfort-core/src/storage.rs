@@ -106,9 +106,26 @@ pub fn create_private_dir_all(path: &Path) -> Result<(), std::io::Error> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(path)?;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("refusing to chmod non-directory {}", path.display()),
+                ));
+            }
+        } else {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(path)?;
+        }
+
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to chmod non-directory {}", path.display()),
+            ));
+        }
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         Ok(())
     }

@@ -37,6 +37,7 @@ enum UiCommand {
     UpdateSettings {
         settings: Box<ComfortSettings>,
         mutates_camera: bool,
+        mutates_autostart: bool,
     },
     SavePage(SettingsPage),
     SetPaused(bool),
@@ -223,6 +224,7 @@ fn run_ipc_worker(
             }
         };
 
+        let mut authoritative_autostart = initial.settings.start_with_windows;
         if init_tx.send(Ok(initial)).is_err() {
             return;
         }
@@ -252,7 +254,14 @@ fn run_ipc_worker(
                         .await;
                         break;
                     }
-                    dispatch_ui_command(&requester, cmd, &window_weak, &shared).await;
+                    dispatch_ui_command(
+                        &requester,
+                        cmd,
+                        &window_weak,
+                        &shared,
+                        &mut authoritative_autostart,
+                    )
+                    .await;
                 }
                 event = events_rx.recv() => {
                     let Some(event) = event else {
@@ -290,14 +299,24 @@ async fn dispatch_ui_command(
     cmd: UiCommand,
     window_weak: &slint::Weak<SettingsWindow>,
     shared: &Arc<Mutex<SharedUiState>>,
+    authoritative_autostart: &mut bool,
 ) {
     match cmd {
         UiCommand::UpdateSettings {
             settings,
             mutates_camera,
+            mutates_autostart,
         } => {
-            handle_update_settings_cmd(requester, *settings, mutates_camera, window_weak, shared)
-                .await;
+            handle_update_settings_cmd(
+                requester,
+                *settings,
+                mutates_camera,
+                mutates_autostart,
+                window_weak,
+                shared,
+                authoritative_autostart,
+            )
+            .await;
         }
         UiCommand::SavePage(page) => {
             let _ = requester
@@ -330,10 +349,13 @@ async fn dispatch_ui_command(
         }
         UiCommand::ChooseCamera(camera) => {
             let _ = requester.request(IpcRequest::ChooseCamera { camera }).await;
-            let mut guard = shared
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.camera_mutation_pending = guard.camera_mutation_pending.saturating_sub(1);
+            let shared_ref = Arc::clone(shared);
+            let _ = slint::invoke_from_event_loop(move || {
+                let mut guard = shared_ref
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.camera_mutation_pending = guard.camera_mutation_pending.saturating_sub(1);
+            });
         }
         UiCommand::MeasureLight => {
             let req = requester.clone();
@@ -365,11 +387,17 @@ async fn dispatch_ui_command(
 
 async fn handle_update_settings_cmd(
     requester: &IpcRequester,
-    settings: ComfortSettings,
+    mut settings: ComfortSettings,
     mutates_camera: bool,
+    mutates_autostart: bool,
     window_weak: &slint::Weak<SettingsWindow>,
     shared: &Arc<Mutex<SharedUiState>>,
+    authoritative_autostart: &mut bool,
 ) {
+    if !mutates_autostart {
+        settings.start_with_windows = *authoritative_autostart;
+    }
+    let attempted_autostart = settings.start_with_windows;
     let response = requester
         .request(IpcRequest::UpdateSettings { settings })
         .await;
@@ -377,6 +405,9 @@ async fn handle_update_settings_cmd(
     let shared_ref = Arc::clone(shared);
     match response {
         Ok(IpcResponse::Ack) => {
+            if mutates_autostart {
+                *authoritative_autostart = attempted_autostart;
+            }
             let _ = slint::invoke_from_event_loop(move || {
                 if mutates_camera {
                     let mut guard = shared_ref
@@ -384,18 +415,23 @@ async fn handle_update_settings_cmd(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.camera_mutation_pending = guard.camera_mutation_pending.saturating_sub(1);
                 }
-                if let Some(win) = weak.upgrade() {
+                if mutates_autostart && let Some(win) = weak.upgrade() {
                     win.set_general_notice(SharedString::new());
                 }
             });
         }
         Ok(IpcResponse::Error { message }) => {
-            let latest = requester.request(IpcRequest::GetState).await.ok();
+            if let Ok(IpcResponse::State { snapshot }) =
+                requester.request(IpcRequest::GetState).await
+            {
+                *authoritative_autostart = snapshot.settings.start_with_windows;
+            }
+            let reverted_autostart = *authoritative_autostart;
             let _ = slint::invoke_from_event_loop(move || {
                 let Some(win) = weak.upgrade() else {
                     return;
                 };
-                let reverted_autostart = {
+                {
                     let mut guard = shared_ref
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -403,21 +439,20 @@ async fn handle_update_settings_cmd(
                         guard.camera_mutation_pending =
                             guard.camera_mutation_pending.saturating_sub(1);
                     }
-                    if let Some(IpcResponse::State { snapshot }) = latest {
-                        guard.settings = snapshot.settings;
-                    }
-                    guard.settings.start_with_windows
-                };
+                    guard.settings.start_with_windows = reverted_autostart;
+                }
                 win.set_start_with_windows(reverted_autostart);
                 win.set_general_notice(message.into());
             });
         }
         _ => {
             if mutates_camera {
-                let mut guard = shared_ref
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.camera_mutation_pending = guard.camera_mutation_pending.saturating_sub(1);
+                let _ = slint::invoke_from_event_loop(move || {
+                    let mut guard = shared_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.camera_mutation_pending = guard.camera_mutation_pending.saturating_sub(1);
+                });
             }
         }
     }
@@ -884,7 +919,18 @@ fn wire_callbacks(
         let shared = Arc::clone(shared);
         let tx = cmd_tx.clone();
         window.on_start_with_windows_toggled(move |enabled| {
-            push_settings(&shared, &tx, |s| s.start_with_windows = enabled);
+            let next = {
+                let mut guard = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.settings.start_with_windows = enabled;
+                guard.settings.clone()
+            };
+            let _ = tx.send(UiCommand::UpdateSettings {
+                settings: Box::new(next),
+                mutates_camera: false,
+                mutates_autostart: true,
+            });
         });
     }
 
@@ -1075,10 +1121,22 @@ fn wire_callbacks(
             if let (Some(win), Some(t)) = (weak.upgrade(), next_time) {
                 let formatted: SharedString = format_time_hhmm(t).into();
                 match field {
-                    0 => win.set_night_start_text(formatted),
-                    1 => win.set_night_end_text(formatted),
-                    2 => win.set_lights_on_text(formatted),
-                    3 => win.set_lights_off_text(formatted),
+                    0 => {
+                        win.set_night_start_text(formatted);
+                        win.set_schedule_time_hint(SharedString::new());
+                    }
+                    1 => {
+                        win.set_night_end_text(formatted);
+                        win.set_schedule_time_hint(SharedString::new());
+                    }
+                    2 => {
+                        win.set_lights_on_text(formatted);
+                        win.set_room_light_time_hint(SharedString::new());
+                    }
+                    3 => {
+                        win.set_lights_off_text(formatted);
+                        win.set_room_light_time_hint(SharedString::new());
+                    }
                     _ => {}
                 }
             }
@@ -1133,6 +1191,7 @@ fn wire_callbacks(
             let _ = tx.send(UiCommand::UpdateSettings {
                 settings: Box::new(updated),
                 mutates_camera: true,
+                mutates_autostart: false,
             });
         });
     }
@@ -1274,6 +1333,7 @@ fn push_settings(
     let _ = tx.send(UiCommand::UpdateSettings {
         settings: Box::new(next),
         mutates_camera: false,
+        mutates_autostart: false,
     });
 }
 

@@ -227,6 +227,12 @@ impl ComfortController {
         self.request_apply();
     }
 
+    #[cfg(test)]
+    pub fn preview_brightness(&self) -> Option<i32> {
+        let raw = self.preview_brightness.load(Ordering::Acquire);
+        (raw != NO_PREVIEW).then_some(raw)
+    }
+
     pub fn handle_display_event(&self, event: DisplayEvent) {
         match event {
             DisplayEvent::TopologyMayHaveChanged => {

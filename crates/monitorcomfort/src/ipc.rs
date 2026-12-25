@@ -23,7 +23,10 @@ pub const MAX_IPC_MESSAGE_BYTES: usize = 256 * 1024;
 const MAX_IPC_CONNECTIONS: usize = 16;
 const MAX_IPC_IN_FLIGHT_PER_CONN: usize = 16;
 const IPC_OUTBOUND_QUEUE_CAP: usize = 64;
+const IPC_SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVER_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Local IPC address: a Windows named pipe or a Linux Unix domain socket path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,12 +206,13 @@ pub struct SessionCleanup {
 pub trait IpcHandler: Send + Sync {
     fn handle(
         &self,
+        session_id: u64,
         request: IpcRequest,
         direct_events: mpsc::UnboundedSender<IpcEvent>,
     ) -> BoxFuture<'_, IpcResponse>;
 
     /// Invoked when an IPC client connection closes (cleanly or unexpectedly).
-    fn on_client_disconnected(&self, _cleanup: SessionCleanup) {}
+    fn on_client_disconnected(&self, _session_id: u64, _cleanup: SessionCleanup) {}
 }
 
 /// Reads a single newline-delimited UTF-8 line capped at `max_bytes`.
@@ -297,7 +301,26 @@ impl SessionTracker {
     }
 }
 
-fn spawn_request_task(
+fn is_long_running_request(request: &IpcRequest) -> bool {
+    matches!(
+        request,
+        IpcRequest::CalibrateLight { .. }
+            | IpcRequest::MeasureLight
+            | IpcRequest::DetectLocation
+            | IpcRequest::ListCameras
+    )
+}
+
+async fn send_response_bounded(tx: &mpsc::Sender<IpcServerMessage>, msg: IpcServerMessage) -> bool {
+    matches!(
+        tokio::time::timeout(IPC_SEND_TIMEOUT, tx.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+fn spawn_long_request_task(
+    session_id: u64,
+    tasks: &mut tokio::task::JoinSet<()>,
     handler: Arc<dyn IpcHandler>,
     reply_tx: mpsc::Sender<IpcServerMessage>,
     tracker: Arc<SessionTracker>,
@@ -305,7 +328,7 @@ fn spawn_request_task(
     envelope: IpcRequestEnvelope,
 ) {
     let is_calibration = tracker.note_request(&envelope.request);
-    tokio::spawn(async move {
+    tasks.spawn(async move {
         let _permit = permit;
         let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<IpcEvent>();
         let event_forward = reply_tx.clone();
@@ -318,18 +341,78 @@ fn spawn_request_task(
             }
         });
 
-        let response = handler.handle(envelope.request, direct_tx).await;
+        let response = handler
+            .handle(session_id, envelope.request, direct_tx)
+            .await;
         if is_calibration {
             tracker.finish_calibration();
         }
         let _ = direct_forwarder.await;
-        let _ = reply_tx
-            .send(IpcServerMessage::Response {
+        let _ = send_response_bounded(
+            &reply_tx,
+            IpcServerMessage::Response {
                 id: envelope.id,
                 response,
-            })
-            .await;
+            },
+        )
+        .await;
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_ipc_envelope(
+    session_id: u64,
+    envelope: IpcRequestEnvelope,
+    handler: &Arc<dyn IpcHandler>,
+    out_tx: &mpsc::Sender<IpcServerMessage>,
+    tracker: &Arc<SessionTracker>,
+    in_flight_limit: &Arc<Semaphore>,
+    in_flight_tasks: &mut tokio::task::JoinSet<()>,
+) -> bool {
+    if is_long_running_request(&envelope.request) {
+        let Ok(permit) = Arc::clone(in_flight_limit).try_acquire_owned() else {
+            return send_response_bounded(
+                out_tx,
+                IpcServerMessage::Response {
+                    id: envelope.id,
+                    response: IpcResponse::Error {
+                        message: "too many concurrent IPC requests".to_owned(),
+                    },
+                },
+            )
+            .await;
+        };
+
+        spawn_long_request_task(
+            session_id,
+            in_flight_tasks,
+            Arc::clone(handler),
+            out_tx.clone(),
+            Arc::clone(tracker),
+            permit,
+            envelope,
+        );
+        return true;
+    }
+
+    // Fast / state-mutating requests execute strictly in FIFO arrival order so
+    // pipelined mutations never reorder and pre-EOF requests finish before cleanup.
+    let _ = tracker.note_request(&envelope.request);
+    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<IpcEvent>();
+    let response = handler
+        .handle(session_id, envelope.request, direct_tx)
+        .await;
+    while let Ok(event) = direct_rx.try_recv() {
+        let _ = out_tx.try_send(IpcServerMessage::Event { event });
+    }
+    send_response_bounded(
+        out_tx,
+        IpcServerMessage::Response {
+            id: envelope.id,
+            response,
+        },
+    )
+    .await
 }
 
 async fn serve_connection<S>(
@@ -340,6 +423,7 @@ async fn serve_connection<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
     let (out_tx, mut out_rx) = mpsc::channel::<IpcServerMessage>(IPC_OUTBOUND_QUEUE_CAP);
@@ -367,9 +451,12 @@ async fn serve_connection<S>(
     });
 
     let in_flight_limit = Arc::new(Semaphore::new(MAX_IPC_IN_FLIGHT_PER_CONN));
+    let mut in_flight_tasks = tokio::task::JoinSet::new();
     let tracker = Arc::new(SessionTracker::new());
 
     loop {
+        while in_flight_tasks.try_join_next().is_some() {}
+
         let line_result = tokio::select! {
             res = read_bounded_line(&mut reader, MAX_IPC_MESSAGE_BYTES) => res,
             _ = shutdown.changed() => {
@@ -404,38 +491,41 @@ async fn serve_connection<S>(
             Ok(env) => env,
             Err(err) => {
                 debug!(error = %err, "Invalid JSON in IPC request; closing connection");
-                let _ = out_tx
-                    .send(IpcServerMessage::Response {
+                let _ = send_response_bounded(
+                    &out_tx,
+                    IpcServerMessage::Response {
                         id: 0,
                         response: IpcResponse::Error {
                             message: format!("invalid IPC request: {err}"),
                         },
-                    })
-                    .await;
+                    },
+                )
+                .await;
                 break;
             }
         };
 
-        let Ok(permit) = Arc::clone(&in_flight_limit).try_acquire_owned() else {
-            let _ = out_tx.try_send(IpcServerMessage::Response {
-                id: envelope.id,
-                response: IpcResponse::Error {
-                    message: "too many concurrent IPC requests".to_owned(),
-                },
-            });
-            continue;
-        };
-
-        spawn_request_task(
-            Arc::clone(&handler),
-            out_tx.clone(),
-            Arc::clone(&tracker),
-            permit,
+        if !dispatch_ipc_envelope(
+            session_id,
             envelope,
-        );
+            &handler,
+            &out_tx,
+            &tracker,
+            &in_flight_limit,
+            &mut in_flight_tasks,
+        )
+        .await
+        {
+            break;
+        }
     }
 
-    handler.on_client_disconnected(tracker.snapshot_cleanup());
+    // Abort and drain any in-flight long-running tasks before disconnect cleanup so no
+    // spawned task can start or mutate state after `on_client_disconnected` runs.
+    in_flight_tasks.abort_all();
+    while in_flight_tasks.join_next().await.is_some() {}
+
+    handler.on_client_disconnected(session_id, tracker.snapshot_cleanup());
     drop(out_tx);
     event_task.abort();
     let _ = writer_task.await;
@@ -982,6 +1072,7 @@ mod unix_ipc_security {
         }
     }
 
+    #[allow(clippy::verbose_bit_mask)] // Octal permission mask is clearer than `trailing_zeros() >= 6`.
     pub fn is_private_user_dir(path: &Path) -> bool {
         let Ok(meta) = std::fs::symlink_metadata(path) else {
             return false;
@@ -990,9 +1081,33 @@ mod unix_ipc_security {
     }
 
     pub fn create_verified_private_dir(path: &Path) -> io::Result<()> {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(path)?;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if !meta.file_type().is_dir() || meta.uid() != current_euid() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "IPC directory {} is not a real directory owned by current user",
+                        path.display()
+                    ),
+                ));
+            }
+        } else {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(path)?;
+        }
+
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_dir() || meta.uid() != current_euid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "IPC directory {} is not a real directory owned by current user",
+                    path.display()
+                ),
+            ));
+        }
+
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
         if !is_private_user_dir(path) {
             return Err(io::Error::new(
@@ -1040,6 +1155,7 @@ mod tests {
     impl IpcHandler for EchoHandler {
         fn handle(
             &self,
+            _session_id: u64,
             request: IpcRequest,
             direct_events: mpsc::UnboundedSender<IpcEvent>,
         ) -> BoxFuture<'_, IpcResponse> {
@@ -1175,6 +1291,7 @@ mod tests {
     impl IpcHandler for SlowCalHandler {
         fn handle(
             &self,
+            _session_id: u64,
             request: IpcRequest,
             direct_events: mpsc::UnboundedSender<IpcEvent>,
         ) -> BoxFuture<'_, IpcResponse> {
@@ -1203,7 +1320,7 @@ mod tests {
             })
         }
 
-        fn on_client_disconnected(&self, cleanup: SessionCleanup) {
+        fn on_client_disconnected(&self, _session_id: u64, cleanup: SessionCleanup) {
             if let Ok(mut guard) = self.cleanup_tx.try_lock()
                 && let Some(tx) = guard.take()
             {
@@ -1289,6 +1406,110 @@ mod tests {
             .expect("cleanup timeout")
             .expect("cleanup value");
         assert!(cleanup.had_preview);
+
+        let _ = shutdown_tx.send(true);
+        server_task.await.expect("server joined");
+    }
+
+    struct OrderRecordingHandler {
+        events: std::sync::Mutex<Vec<String>>,
+        done_tx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl IpcHandler for OrderRecordingHandler {
+        fn handle(
+            &self,
+            _session_id: u64,
+            request: IpcRequest,
+            _direct_events: mpsc::UnboundedSender<IpcEvent>,
+        ) -> BoxFuture<'_, IpcResponse> {
+            Box::pin(async move {
+                if let IpcRequest::SetPreviewBrightness { brightness } = request {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push(format!("preview:{brightness:?}"));
+                }
+                IpcResponse::Ack
+            })
+        }
+
+        fn on_client_disconnected(&self, _session_id: u64, cleanup: SessionCleanup) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("disconnect:{}", cleanup.had_preview));
+            if let Ok(mut guard) = self.done_tx.try_lock()
+                && let Some(tx) = guard.take()
+            {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ipc_fast_requests_execute_in_order_before_eof_disconnect_cleanup() {
+        let (endpoint, _guard) = unique_test_endpoint();
+        let (events_tx, _) = broadcast::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let handler = Arc::new(OrderRecordingHandler {
+            events: std::sync::Mutex::new(Vec::new()),
+            done_tx: tokio::sync::Mutex::new(Some(done_tx)),
+        });
+
+        let srv_endpoint = endpoint.clone();
+        let srv_handler = Arc::clone(&handler);
+        let server_task = tokio::spawn(async move {
+            run_server(srv_endpoint, srv_handler, events_tx, shutdown_rx)
+                .await
+                .expect("server ran cleanly");
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        #[cfg(windows)]
+        let mut raw = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(&endpoint.address)
+            .expect("raw connect");
+        #[cfg(unix)]
+        let mut raw = tokio::net::UnixStream::connect(&endpoint.address)
+            .await
+            .expect("raw connect");
+
+        // Pipeline two preview updates and immediately close (EOF) without waiting for replies.
+        let line1 = serde_json::to_string(&IpcRequestEnvelope {
+            id: 1,
+            request: IpcRequest::SetPreviewBrightness {
+                brightness: Some(50),
+            },
+        })
+        .unwrap();
+        let line2 = serde_json::to_string(&IpcRequestEnvelope {
+            id: 2,
+            request: IpcRequest::SetPreviewBrightness {
+                brightness: Some(75),
+            },
+        })
+        .unwrap();
+        raw.write_all(format!("{line1}\n{line2}\n").as_bytes())
+            .await
+            .expect("write pipelined");
+        let _ = raw.shutdown().await;
+        drop(raw);
+
+        tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("disconnect timeout")
+            .expect("disconnect signal");
+
+        assert_eq!(
+            *handler.events.lock().unwrap(),
+            vec![
+                "preview:Some(50)".to_owned(),
+                "preview:Some(75)".to_owned(),
+                "disconnect:true".to_owned(),
+            ]
+        );
 
         let _ = shutdown_tx.send(true);
         server_task.await.expect("server joined");

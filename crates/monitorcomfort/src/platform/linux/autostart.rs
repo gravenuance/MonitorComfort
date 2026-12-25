@@ -5,7 +5,6 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use monitorcomfort_core::storage::create_private_dir_all;
 use tracing::info;
 
 use crate::platform::AutostartBackend;
@@ -48,7 +47,9 @@ impl AutostartBackend for LinuxAutostartBackend {
             }
 
             if let Some(parent) = desktop_path.parent() {
-                create_private_dir_all(parent).map_err(|err| {
+                // `~/.config/autostart` is a shared XDG directory (often symlinked in dotfiles),
+                // so avoid tightening its directory mode; the `.desktop` entry itself is 0600.
+                fs::create_dir_all(parent).map_err(|err| {
                     format!(
                         "could not create autostart directory {}: {err}",
                         parent.display()

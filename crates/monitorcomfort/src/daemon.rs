@@ -40,7 +40,7 @@ pub struct DaemonHost {
     clock: Arc<dyn Clock>,
     events_tx: broadcast::Sender<IpcEvent>,
     settings_child: Mutex<Option<Child>>,
-    calibration_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    calibration_cancel: Mutex<Option<(u64, Arc<AtomicBool>)>>,
 }
 
 #[allow(clippy::needless_pass_by_value)] // Matches `UiStateStore`'s `FnMut(String)` callback signature.
@@ -361,11 +361,23 @@ impl DaemonHost {
     }
 
     fn cancel_active_calibration(&self) {
-        if let Some(flag) = self
+        if let Some((_, flag)) = self
             .calibration_cancel
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn cancel_calibration_for_session(&self, session_id: u64) {
+        if let Some((owner, flag)) = self
+            .calibration_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && *owner == session_id
         {
             flag.store(true, Ordering::Relaxed);
         }
@@ -375,6 +387,7 @@ impl DaemonHost {
 impl IpcHandler for DaemonHost {
     fn handle(
         &self,
+        session_id: u64,
         request: IpcRequest,
         direct_events: mpsc::UnboundedSender<IpcEvent>,
     ) -> BoxFuture<'_, IpcResponse> {
@@ -447,7 +460,7 @@ impl IpcHandler for DaemonHost {
                     IpcResponse::LightMeasured { reading, error }
                 }
                 IpcRequest::CalibrateLight { level, brightness } => {
-                    self.handle_calibrate_light(level, brightness, direct_events)
+                    self.handle_calibrate_light(session_id, level, brightness, direct_events)
                         .await
                 }
                 IpcRequest::CancelCalibration => {
@@ -471,12 +484,12 @@ impl IpcHandler for DaemonHost {
         })
     }
 
-    fn on_client_disconnected(&self, cleanup: crate::ipc::SessionCleanup) {
+    fn on_client_disconnected(&self, session_id: u64, cleanup: crate::ipc::SessionCleanup) {
         if cleanup.had_preview {
             self.controller.set_preview_brightness(None);
         }
         if cleanup.had_calibration {
-            self.cancel_active_calibration();
+            self.cancel_calibration_for_session(session_id);
         }
         if cleanup.had_settings_write {
             self.settings.flush();
@@ -526,6 +539,7 @@ impl DaemonHost {
 
     async fn handle_calibrate_light(
         &self,
+        session_id: u64,
         level: CalibrationLevel,
         brightness: i32,
         direct_events: mpsc::UnboundedSender<IpcEvent>,
@@ -536,7 +550,7 @@ impl DaemonHost {
                 .calibration_cancel
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(prev) = slot.replace(Arc::clone(&cancel)) {
+            if let Some((_, prev)) = slot.replace((session_id, Arc::clone(&cancel))) {
                 prev.store(true, Ordering::Relaxed);
             }
         }
@@ -564,7 +578,10 @@ impl DaemonHost {
                 .calibration_cancel
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+            if slot
+                .as_ref()
+                .is_some_and(|(_, cur)| Arc::ptr_eq(cur, &cancel))
+            {
                 *slot = None;
             }
         }
@@ -725,12 +742,14 @@ mod tests {
 
         let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
         assert_eq!(
-            host.handle(IpcRequest::Ping, ev_tx.clone()).await,
+            host.handle(1, IpcRequest::Ping, ev_tx.clone()).await,
             IpcResponse::Pong
         );
 
         // DetectLocation updates settings to Munich.
-        let loc_resp = host.handle(IpcRequest::DetectLocation, ev_tx.clone()).await;
+        let loc_resp = host
+            .handle(1, IpcRequest::DetectLocation, ev_tx.clone())
+            .await;
         match loc_resp {
             IpcResponse::LocationDetected { location, .. } => {
                 assert_eq!(location, Some(GeoLocation::new(48.14, 11.58).unwrap()));
@@ -743,6 +762,7 @@ mod tests {
         updated.start_with_windows = !updated.start_with_windows;
         assert_eq!(
             host.handle(
+                1,
                 IpcRequest::UpdateSettings { settings: updated },
                 ev_tx.clone()
             )
@@ -753,13 +773,13 @@ mod tests {
 
         // Pause and resume.
         assert_eq!(
-            host.handle(IpcRequest::SetPaused { paused: true }, ev_tx.clone())
+            host.handle(1, IpcRequest::SetPaused { paused: true }, ev_tx.clone())
                 .await,
             IpcResponse::Ack
         );
         assert!(host.controller.is_paused());
         assert_eq!(
-            host.handle(IpcRequest::SetPaused { paused: false }, ev_tx)
+            host.handle(1, IpcRequest::SetPaused { paused: false }, ev_tx)
                 .await,
             IpcResponse::Ack
         );
@@ -804,6 +824,7 @@ mod tests {
 
         let resp = host
             .handle(
+                1,
                 IpcRequest::UpdateSettings { settings: updated },
                 ev_tx.clone(),
             )
@@ -811,9 +832,11 @@ mod tests {
         assert!(matches!(resp, IpcResponse::Error { .. }));
         assert_eq!(host.snapshot().settings.start_with_windows, original);
 
-        // Set preview and then simulate an unclean client disconnect -> preview must clear.
+        // Set preview and then simulate an unclean client disconnect -> preview must clear
+        // and settings must flush to disk.
         assert_eq!(
             host.handle(
+                1,
                 IpcRequest::SetPreviewBrightness {
                     brightness: Some(33)
                 },
@@ -822,10 +845,43 @@ mod tests {
             .await,
             IpcResponse::Ack
         );
-        host.on_client_disconnected(crate::ipc::SessionCleanup {
-            had_preview: true,
-            had_calibration: false,
-            had_settings_write: true,
-        });
+        assert_eq!(host.controller.preview_brightness(), Some(33));
+
+        // Active calibration owned by session 2 must NOT be cancelled when session 1 disconnects.
+        let session2_cancel = Arc::new(AtomicBool::new(false));
+        *host
+            .calibration_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((2, Arc::clone(&session2_cancel)));
+
+        host.on_client_disconnected(
+            1,
+            crate::ipc::SessionCleanup {
+                had_preview: true,
+                had_calibration: true,
+                had_settings_write: true,
+            },
+        );
+        assert_eq!(host.controller.preview_brightness(), None);
+        assert!(
+            !session2_cancel.load(Ordering::Acquire),
+            "disconnecting session 1 must not cancel session 2's calibration"
+        );
+        assert!(
+            dir.path().join("settings").join("settings.json").exists(),
+            "disconnect cleanup must flush pending settings writes"
+        );
+
+        // Disconnecting session 2 itself must cancel session 2's calibration.
+        host.on_client_disconnected(
+            2,
+            crate::ipc::SessionCleanup {
+                had_preview: false,
+                had_calibration: true,
+                had_settings_write: false,
+            },
+        );
+        assert!(session2_cancel.load(Ordering::Acquire));
     }
 }
