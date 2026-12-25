@@ -1,8 +1,9 @@
-use chrono::{DateTime, NaiveTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ambient::{AmbientMapping, AmbientReading};
+use crate::clock::minutes_of_day;
 use crate::colour::ColourTemperature;
 use crate::settings::{ComfortSettings, LightColour, LightLevel, RoomLightSettings};
 use crate::solar::{GeoLocation, SolarCalculator};
@@ -300,14 +301,10 @@ impl ComfortPlanner {
     pub fn night_weight(now: NaiveTime, night_start: NaiveTime, night_end: NaiveTime) -> f64 {
         const MINUTES_PER_DAY: f64 = 24.0 * 60.0;
         let ramp = Self::NIGHT_RAMP_MINUTES;
-        let since_start = Self::wrap(
-            Self::minutes_of_day(now) - Self::minutes_of_day(night_start),
-            MINUTES_PER_DAY,
-        );
-        let night_length = Self::wrap(
-            Self::minutes_of_day(night_end) - Self::minutes_of_day(night_start),
-            MINUTES_PER_DAY,
-        );
+        let since_start =
+            (minutes_of_day(now) - minutes_of_day(night_start)).rem_euclid(MINUTES_PER_DAY);
+        let night_length =
+            (minutes_of_day(night_end) - minutes_of_day(night_start)).rem_euclid(MINUTES_PER_DAY);
 
         if since_start < night_length {
             return (since_start / ramp).min(1.0);
@@ -333,14 +330,10 @@ impl ComfortPlanner {
     /// How far through the lit window `local_time` is, 0 at `on_time` up to just under 1 at `off_time`.
     pub fn lit_fraction(local_time: NaiveTime, room_light: &RoomLightSettings) -> Option<f64> {
         const MINUTES_PER_DAY: f64 = 24.0 * 60.0;
-        let since_on = Self::wrap(
-            Self::minutes_of_day(local_time) - Self::minutes_of_day(room_light.on_time),
-            MINUTES_PER_DAY,
-        );
-        let length = Self::wrap(
-            Self::minutes_of_day(room_light.off_time) - Self::minutes_of_day(room_light.on_time),
-            MINUTES_PER_DAY,
-        );
+        let since_on = (minutes_of_day(local_time) - minutes_of_day(room_light.on_time))
+            .rem_euclid(MINUTES_PER_DAY);
+        let length = (minutes_of_day(room_light.off_time) - minutes_of_day(room_light.on_time))
+            .rem_euclid(MINUTES_PER_DAY);
         (since_on < length).then(|| since_on / length)
     }
 
@@ -360,11 +353,6 @@ impl ComfortPlanner {
         }
     }
 
-    fn minutes_of_day(time: NaiveTime) -> f64 {
-        f64::from(time.num_seconds_from_midnight()) / 60.0
-            + f64::from(time.nanosecond()) / 60_000_000_000.0
-    }
-
     fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
         let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
         t * t * (3.0 - (2.0 * t))
@@ -372,14 +360,5 @@ impl ComfortPlanner {
 
     fn lerp(from: f64, to: f64, weight: f64) -> f64 {
         from + ((to - from) * weight)
-    }
-
-    fn wrap(value: f64, period: f64) -> f64 {
-        let result = value % period;
-        if result < 0.0 {
-            result + period
-        } else {
-            result
-        }
     }
 }

@@ -1,7 +1,13 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveTime, Timelike, Utc};
+
+/// Fractional minutes elapsed since midnight for a wall-clock `NaiveTime`.
+pub fn minutes_of_day(time: NaiveTime) -> f64 {
+    f64::from(time.num_seconds_from_midnight()) / 60.0
+        + f64::from(time.nanosecond()) / 60_000_000_000.0
+}
 
 /// Abstraction over wall-clock time so domain logic and tests stay deterministic.
 pub trait Clock: Send + Sync {

@@ -4,13 +4,13 @@ use tracing::{info, warn};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegQueryValueExW,
-    RegSetValueExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
 };
 use windows::core::PCWSTR;
 
 use crate::platform::AutostartBackend;
 use crate::platform::windows::ddc::{to_wide_null, utf16_z_to_string};
+use crate::platform::windows::query_reg_value;
 
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "MonitorComfort";
@@ -127,52 +127,21 @@ fn apply_to_key(hkey: HKEY, exe_path: &Path, enabled: bool) -> Result<(), String
 }
 
 fn read_string_value(hkey: HKEY, name: &str) -> Option<String> {
-    let wide_name = to_wide_null(name);
-    let mut value_type = REG_VALUE_TYPE(0);
-    let mut byte_len = 0_u32;
-
-    // SAFETY: Querying size of a `REG_SZ` value on an open key.
-    let status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(wide_name.as_ptr()),
-            None,
-            Some(&raw mut value_type),
-            None,
-            Some(&raw mut byte_len),
-        )
-    };
-    if status != ERROR_SUCCESS || value_type != REG_SZ || byte_len == 0 || byte_len > 65_536 {
-        return None;
-    }
-
-    let u16_len = (byte_len as usize).div_ceil(2);
-    let mut buf = vec![0_u16; u16_len];
-    let mut actual_bytes = byte_len;
-    // SAFETY: `buf` has at least `actual_bytes` writable bytes.
-    let status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(wide_name.as_ptr()),
-            None,
-            Some(&raw mut value_type),
-            Some(buf.as_mut_ptr().cast::<u8>()),
-            Some(&raw mut actual_bytes),
-        )
-    };
-    if status != ERROR_SUCCESS || value_type != REG_SZ {
-        return None;
-    }
-    Some(utf16_z_to_string(&buf))
+    let bytes = query_reg_value(hkey, name, REG_SZ)?;
+    let words: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&chunk| u16::from_le_bytes(chunk))
+        .collect();
+    Some(utf16_z_to_string(&words))
 }
 
-/// Returns `true` when running from a cargo build directory (`\target\debug\` or `\target\release\`)
-/// or a `.NET` `\bin\` directory, so dev runs never overwrite the user's installed Run entry.
+/// Returns `true` when running from a cargo build directory (`\target\debug\` or `\target\release\`),
+/// so dev runs never overwrite the user's installed Run entry.
 pub(crate) fn is_development_build(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
-    lower.contains(r"\target\debug\")
-        || lower.contains(r"\target\release\")
-        || lower.contains(r"\bin\")
+    lower.contains(r"\target\debug\") || lower.contains(r"\target\release\")
 }
 
 #[cfg(test)]

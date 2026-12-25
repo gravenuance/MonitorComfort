@@ -21,12 +21,20 @@ impl StorageLocations {
     pub const CACHE_DIR_VARIABLE: &'static str = "MONITORCOMFORT_CACHE_DIR";
     const FOLDER_NAME: &'static str = "MonitorComfort";
 
-    /// The current user's folders, created, honouring `MONITORCOMFORT_CACHE_DIR`.
-    pub fn for_current_user() -> Result<Self, std::io::Error> {
+    /// Resolves the current user's folders without creating them (used by `--help`).
+    pub fn resolve_for_current_user() -> Result<Self, std::io::Error> {
         let (settings_root, cache_root) = current_user_roots()?;
         let cache_override = env::var(Self::CACHE_DIR_VARIABLE).ok();
-        let resolved = Self::resolve(&settings_root, &cache_root, cache_override.as_deref());
-        resolved.create_directories()
+        Ok(Self::resolve(
+            &settings_root,
+            &cache_root,
+            cache_override.as_deref(),
+        ))
+    }
+
+    /// The current user's folders, created, honouring `MONITORCOMFORT_CACHE_DIR`.
+    pub fn for_current_user() -> Result<Self, std::io::Error> {
+        Self::resolve_for_current_user()?.create_directories()
     }
 
     pub fn resolve(

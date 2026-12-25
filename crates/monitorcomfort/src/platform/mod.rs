@@ -1,3 +1,4 @@
+pub mod camera_common;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod linux_protocol;

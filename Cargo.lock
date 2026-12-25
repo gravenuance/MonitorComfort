@@ -2281,6 +2281,7 @@ dependencies = [
  "pastey",
  "rustc-hash 2.1.5",
  "serde",
+ "tokio",
  "zbus 6.8.0",
 ]
 

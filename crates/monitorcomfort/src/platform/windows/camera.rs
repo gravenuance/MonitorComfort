@@ -1,12 +1,8 @@
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
-use monitorcomfort_core::ambient::{
-    CameraChoice, CameraDevice, CameraLimits, CameraSetting, ControlRange, FrameSize,
-    LockedMetering,
-};
-use tracing::{debug, info, warn};
+use monitorcomfort_core::ambient::{CameraDevice, CameraLimits, ControlRange, FrameSize};
+use tracing::warn;
 use windows::Win32::Media::DirectShow::{
     CameraControl_Exposure, CameraControl_Flags_Auto, CameraControl_Flags_Manual, IAMCameraControl,
     IAMVideoProcAmp, VideoProcAmp_Flags_Auto, VideoProcAmp_Flags_Manual, VideoProcAmp_Gain,
@@ -26,76 +22,25 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, Interface};
 
-use crate::platform::{
-    CameraMeterBackend, CameraProbe, CameraProbeStep, CameraSample, CameraSweeps, MeterResult,
+use crate::platform::camera_common::{
+    CameraError, CameraStreamOps, finish_camera_action, mean_bgrx_linear_luma, measure_stream,
+    missing_camera_result, open_first_usable_session, probe_stream, sweep_stream,
 };
+use crate::platform::{CameraMeterBackend, CameraProbe, CameraSample, CameraSweeps, MeterResult};
 
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
-const SETTLED_FOR: Duration = Duration::from_secs(1);
-const MINIMUM_SETTLE: Duration = Duration::from_secs(2);
-const FRAMES_AFTER_CHANGE: usize = 4;
-const FRAMES_AVERAGED: usize = 8;
 const MAXIMUM_EMPTY_READS: usize = 200;
-const PIXEL_STRIDE_BYTES: usize = 16;
 const E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
+const WINDOWS_ACCESS_DENIED_MESSAGE: &str = "Camera access is off in Windows privacy settings.";
 
-static LINEAR_FROM_SRGB: OnceLock<[f64; 256]> = OnceLock::new();
-
-fn linear_table() -> &'static [f64; 256] {
-    LINEAR_FROM_SRGB.get_or_init(|| {
-        let mut table = [0.0_f64; 256];
-        for (i, slot) in table.iter_mut().enumerate() {
-            let c = f64::from(u8::try_from(i).unwrap_or(0)) / 255.0;
-            *slot = if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            };
-        }
-        table
-    })
-}
-
-/// Internal camera error classified for user-facing messages and `CameraChoice` skipping.
-#[derive(Debug)]
-enum CameraError {
-    NotSupported(String),
-    AccessDenied(String),
-    BusyOrFailed(String),
-    Cancelled,
-}
-
-impl std::fmt::Display for CameraError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotSupported(detail)
-            | Self::AccessDenied(detail)
-            | Self::BusyOrFailed(detail) => f.write_str(detail),
-            Self::Cancelled => f.write_str("cancelled"),
-        }
-    }
-}
-
-impl CameraError {
-    fn from_win(action: &str, err: &windows::core::Error) -> Self {
-        if err.code().0 == E_ACCESSDENIED {
-            Self::AccessDenied(format!("{action}: {}", err.message()))
-        } else {
-            Self::BusyOrFailed(format!(
-                "{action}: 0x{:08X} {}",
-                err.code().0,
-                err.message()
-            ))
-        }
-    }
-
-    fn user_message(&self) -> String {
-        match self {
-            Self::NotSupported(_) => "This camera can't be used as a light meter.".to_owned(),
-            Self::AccessDenied(_) => "Camera access is off in Windows privacy settings.".to_owned(),
-            Self::BusyOrFailed(_) => "Camera busy or unavailable.".to_owned(),
-            Self::Cancelled => "Camera reading cancelled.".to_owned(),
-        }
+fn win_camera_error(action: &str, err: &windows::core::Error) -> CameraError {
+    if err.code().0 == E_ACCESSDENIED {
+        CameraError::AccessDenied(format!("{action}: {}", err.message()))
+    } else {
+        CameraError::BusyOrFailed(format!(
+            "{action}: 0x{:08X} {}",
+            err.code().0,
+            err.message()
+        ))
     }
 }
 
@@ -119,7 +64,7 @@ impl WindowsCameraMeter {
         }
         // SAFETY: `MFStartup` initializes Media Foundation once per process.
         unsafe { MFStartup(MF_VERSION, 0) }
-            .map_err(|err| CameraError::from_win("start Media Foundation", &err))?;
+            .map_err(|err| win_camera_error("start Media Foundation", &err))?;
         self.mf_started.store(true, Ordering::Release);
         Ok(())
     }
@@ -131,7 +76,7 @@ impl WindowsCameraMeter {
         work: F,
     ) -> MeterResult<T>
     where
-        F: FnOnce(&CameraSession) -> Result<T, CameraError>,
+        F: FnOnce(&mut CameraSession) -> Result<T, CameraError>,
     {
         let _lock = self
             .gate
@@ -141,36 +86,21 @@ impl WindowsCameraMeter {
 
         if let Err(err) = self.ensure_started() {
             warn!(action, error = %err, "Could not start Media Foundation");
-            return MeterResult::err(err.user_message());
+            return MeterResult::err(err.user_message(WINDOWS_ACCESS_DENIED_MESSAGE));
         }
 
-        let session = match CameraSession::open(camera_id) {
+        let mut session = match CameraSession::open(camera_id) {
             Ok(Some(session)) => session,
-            Ok(None) => {
-                let message = if camera_id.is_none() {
-                    "No camera found."
-                } else {
-                    "The calibrated camera isn't connected."
-                };
-                return MeterResult::err(message);
-            }
+            Ok(None) => return missing_camera_result(camera_id),
             Err(err) => {
                 warn!(action, error = %err, "Could not open camera");
-                return MeterResult::err(err.user_message());
+                return MeterResult::err(err.user_message(WINDOWS_ACCESS_DENIED_MESSAGE));
             }
         };
 
         let device = session.device.clone();
-        match work(&session) {
-            Ok(value) => {
-                debug!(camera = %device.name, action, "Camera action complete");
-                MeterResult::ok(value, Some(device))
-            }
-            Err(err) => {
-                warn!(camera = %device.name, action, error = %err, "Camera action failed");
-                MeterResult::err(err.user_message())
-            }
-        }
+        let outcome = work(&mut session);
+        finish_camera_action(device, action, WINDOWS_ACCESS_DENIED_MESSAGE, outcome)
     }
 }
 
@@ -203,12 +133,14 @@ impl CameraMeterBackend for WindowsCameraMeter {
     }
 
     fn measure(&self, camera_id: Option<&str>, cancel: &AtomicBool) -> MeterResult<CameraSample> {
-        self.run_with_session(camera_id, "measure", |session| session.measure(cancel))
+        self.run_with_session(camera_id, "measure", |session| {
+            measure_stream(session, cancel)
+        })
     }
 
     fn sweep(&self, camera_id: Option<&str>, cancel: &AtomicBool) -> MeterResult<CameraSweeps> {
         self.run_with_session(camera_id, "measure response of", |session| {
-            session.sweep(cancel)
+            sweep_stream(session, cancel)
         })
     }
 
@@ -219,7 +151,7 @@ impl CameraMeterBackend for WindowsCameraMeter {
         cancel: &AtomicBool,
     ) -> MeterResult<CameraProbe> {
         self.run_with_session(camera_id, "probe", |session| {
-            session.probe(frames_per_step, cancel)
+            probe_stream(session, frames_per_step, cancel)
         })
     }
 }
@@ -267,42 +199,20 @@ impl CameraSession {
             .map(|act| (describe_activate(&act), act))
             .collect();
         let all_devices: Vec<CameraDevice> = devices.iter().map(|(d, _)| d.clone()).collect();
-        let candidates = CameraChoice::candidates(&all_devices, chosen_id);
 
-        let mut last_error: Option<CameraError> = None;
-        for candidate in candidates {
-            let Some((_, activate)) = devices.iter().find(|(d, _)| d.id == candidate.id) else {
-                continue;
-            };
-            match Self::open_activate(activate.clone(), candidate.clone()) {
-                Ok(session) => return Ok(Some(session)),
-                Err(CameraError::NotSupported(reason)) => {
-                    info!(
-                        camera_name = %candidate.name,
-                        camera_id = %candidate.id,
-                        reason = %reason,
-                        "Skipping camera without manual exposure/gain"
-                    );
-                    last_error = Some(CameraError::NotSupported(reason));
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        if let Some(err) = last_error {
-            // Every candidate existed, but none supported manual metering.
-            if chosen_id.is_some() {
-                return Err(err);
-            }
-            return Err(err);
-        }
-        Ok(None)
+        open_first_usable_session(&all_devices, chosen_id, |candidate| {
+            let (_, activate) = devices
+                .iter()
+                .find(|(d, _)| d.id == candidate.id)
+                .ok_or_else(|| CameraError::BusyOrFailed("camera disappeared".to_owned()))?;
+            Self::open_activate(activate.clone(), candidate.clone())
+        })
     }
 
     fn open_activate(activate: IMFActivate, device: CameraDevice) -> Result<Self, CameraError> {
         // SAFETY: Activating `IMFMediaSource` from an enumerated `IMFActivate`.
         let source: IMFMediaSource = unsafe { activate.ActivateObject() }
-            .map_err(|err| CameraError::from_win("activate camera", &err))?;
+            .map_err(|err| win_camera_error("activate camera", &err))?;
 
         // Check manual exposure BEFORE creating the source reader, so virtual cameras that reject
         // stream opening or lack manual exposure get cleanly skipped as `NotSupported`.
@@ -327,13 +237,19 @@ impl CameraSession {
         };
 
         let picture: Option<IAMVideoProcAmp> = source.cast().ok();
-        let gain_range = picture
+        let gain_raw = picture
             .as_ref()
-            .and_then(|p| manual_proc_range(p, VideoProcAmp_Gain.0));
+            .and_then(|p| proc_range_raw(p, VideoProcAmp_Gain.0));
+        let gain_range = gain_raw.and_then(|(min, max, step, flags)| {
+            ((flags & VideoProcAmp_Flags_Manual.0) != 0 && max > min)
+                .then(|| ControlRange::new(min, max, step).ok())
+                .flatten()
+        });
         if gain_range.is_none()
-            && picture
-                .as_ref()
-                .is_some_and(|p| has_auto_only_proc(p, VideoProcAmp_Gain.0))
+            && gain_raw.is_some_and(|(_, _, _, flags)| {
+                (flags & VideoProcAmp_Flags_Auto.0) != 0
+                    && (flags & VideoProcAmp_Flags_Manual.0) == 0
+            })
         {
             shutdown_activate(&activate);
             return Err(CameraError::NotSupported(
@@ -372,109 +288,31 @@ impl CameraSession {
         })
     }
 
-    fn measure(&self, cancel: &AtomicBool) -> Result<CameraSample, CameraError> {
-        let (exposure, gain, white_balance) = self.settle(cancel)?;
-        let mut read_error: Option<CameraError> = None;
-
-        let (setting, mean_y) =
-            LockedMetering::measure(self.limits, CameraSetting::new(exposure, gain), |setting| {
-                if read_error.is_some() {
-                    return 0.0;
-                }
-                if let Err(err) = self.lock_exposure_gain(setting.exposure_log2, setting.gain) {
-                    read_error = Some(err);
-                    return 0.0;
-                }
-                match self.mean_linear_y(FRAMES_AVERAGED, cancel) {
-                    Ok(y) => y,
-                    Err(err) => {
-                        read_error = Some(err);
-                        0.0
-                    }
-                }
-            });
-
-        if let Some(err) = read_error {
-            return Err(err);
+    fn gain_now(&self) -> Result<i32, CameraError> {
+        match (&self.picture, self.saved_gain) {
+            (Some(pic), Some(_)) => get_proc_control(pic, VideoProcAmp_Gain.0)
+                .map(|(v, _)| v)
+                .ok_or_else(|| CameraError::BusyOrFailed("could not read camera gain".to_owned())),
+            _ => Ok(0),
         }
-        Ok(CameraSample {
-            exposure_log2: setting.exposure_log2,
-            gain: setting.gain,
-            white_balance_kelvin: white_balance,
-            mean_linear_y: mean_y,
-        })
     }
 
-    fn sweep(&self, cancel: &AtomicBool) -> Result<CameraSweeps, CameraError> {
-        let (settled_exposure, _, _) = self.settle(cancel)?;
-        let exp_range = self.limits.exposure;
-
-        let mid_gain = self.limits.metering_gain();
-        let mut exposures = Vec::new();
-        let longest = exp_range.max().min(settled_exposure + 2 * exp_range.step());
-        let mut exposure = exp_range.snap(settled_exposure - 5 * exp_range.step());
-        while exposure <= longest {
-            self.lock_exposure_gain(exposure, mid_gain)?;
-            let y = self.mean_linear_y(FRAMES_AVERAGED / 2, cancel)?;
-            exposures.push((exposure, y));
-            match exposure.checked_add(exp_range.step()) {
-                Some(next) if next > exposure => exposure = next,
-                _ => break,
+    fn white_balance_now(&self) -> Option<i32> {
+        match (&self.picture, self.saved_white_balance) {
+            (Some(pic), Some(_)) => {
+                get_proc_control(pic, VideoProcAmp_WhiteBalance.0).map(|(v, _)| v)
             }
+            _ => None,
         }
+    }
+}
 
-        let gain_exposure = exp_range.snap(settled_exposure - 1);
-        let mut gains = Vec::new();
-        for gain in self.limits.gain_ladder(8).unwrap_or_default() {
-            self.lock_exposure_gain(gain_exposure, gain)?;
-            let y = self.mean_linear_y(FRAMES_AVERAGED / 2, cancel)?;
-            gains.push((gain, y));
-        }
-
-        Ok(CameraSweeps {
-            exposure: exposures,
-            gain: gains,
-        })
+impl CameraStreamOps for CameraSession {
+    fn limits(&self) -> CameraLimits {
+        self.limits
     }
 
-    fn probe(
-        &self,
-        frames_per_step: usize,
-        cancel: &AtomicBool,
-    ) -> Result<CameraProbe, CameraError> {
-        let (exposure, gain, _) = self.settle(cancel)?;
-        let settled_y = self.read_frames((frames_per_step / 2).max(1), cancel)?;
-
-        self.lock_exposure_gain(exposure, gain)?;
-        let mut steps = vec![CameraProbeStep {
-            exposure_log2: exposure,
-            gain,
-            frames_y: self.read_frames(frames_per_step, cancel)?,
-        }];
-
-        let gain_exposure = self.limits.exposure.snap(exposure - 1);
-        let mut gains = self.limits.gain_ladder(4).unwrap_or_default();
-        let reversed: Vec<i32> = gains.iter().rev().skip(1).copied().collect();
-        gains.extend(reversed);
-
-        for g in gains {
-            self.lock_exposure_gain(gain_exposure, g)?;
-            steps.push(CameraProbeStep {
-                exposure_log2: gain_exposure,
-                gain: g,
-                frames_y: self.read_frames(frames_per_step, cancel)?,
-            });
-        }
-
-        Ok(CameraProbe {
-            settled_exposure_log2: exposure,
-            settled_gain: gain,
-            settled_frames_y: settled_y,
-            steps,
-        })
-    }
-
-    fn settle(&self, cancel: &AtomicBool) -> Result<(i32, i32, Option<i32>), CameraError> {
+    fn enable_auto(&mut self) {
         // SAFETY: Restoring auto mode for exposure (and WB if supported) so AE can settle.
         let _ = unsafe {
             self.camera.Set(
@@ -493,54 +331,20 @@ impl CameraSession {
                 )
             };
         }
-
-        let start = Instant::now();
-        let mut last: Option<(i32, i32, Option<i32>)> = None;
-        let mut stable_since = Duration::ZERO;
-
-        while start.elapsed() < SETTLE_TIMEOUT {
-            self.read_frame(cancel)?;
-            let exp = get_camera_control(&self.camera, CameraControl_Exposure.0)
-                .map(|(v, _)| v)
-                .ok_or_else(|| {
-                    CameraError::BusyOrFailed("could not read camera exposure".to_owned())
-                })?;
-            let gain = self.gain_now()?;
-            let wb = self.white_balance_now();
-            let current = (exp, gain, wb);
-
-            if last != Some(current) {
-                last = Some(current);
-                stable_since = start.elapsed();
-            } else if start.elapsed().saturating_sub(stable_since) >= SETTLED_FOR
-                && start.elapsed() >= MINIMUM_SETTLE
-            {
-                break;
-            }
-        }
-
-        last.ok_or_else(|| CameraError::NotSupported("The camera delivered no frames.".to_owned()))
     }
 
-    fn gain_now(&self) -> Result<i32, CameraError> {
-        match (&self.picture, self.saved_gain) {
-            (Some(pic), Some(_)) => get_proc_control(pic, VideoProcAmp_Gain.0)
-                .map(|(v, _)| v)
-                .ok_or_else(|| CameraError::BusyOrFailed("could not read camera gain".to_owned())),
-            _ => Ok(0),
-        }
+    fn read_controls(&self) -> Result<(i32, i32, Option<i32>), CameraError> {
+        let exp = get_camera_control(&self.camera, CameraControl_Exposure.0)
+            .map(|(v, _)| v)
+            .ok_or_else(|| {
+                CameraError::BusyOrFailed("could not read camera exposure".to_owned())
+            })?;
+        let gain = self.gain_now()?;
+        let wb = self.white_balance_now();
+        Ok((exp, gain, wb))
     }
 
-    fn white_balance_now(&self) -> Option<i32> {
-        match (&self.picture, self.saved_white_balance) {
-            (Some(pic), Some(_)) => {
-                get_proc_control(pic, VideoProcAmp_WhiteBalance.0).map(|(v, _)| v)
-            }
-            _ => None,
-        }
-    }
-
-    fn lock_exposure_gain(&self, exposure: i32, gain: i32) -> Result<(), CameraError> {
+    fn lock_exposure_gain(&mut self, exposure: i32, gain: i32) -> Result<(), CameraError> {
         // SAFETY: Locking manual exposure on `IAMCameraControl`.
         unsafe {
             self.camera.Set(
@@ -549,37 +353,17 @@ impl CameraSession {
                 CameraControl_Flags_Manual.0,
             )
         }
-        .map_err(|err| CameraError::from_win("lock exposure", &err))?;
+        .map_err(|err| win_camera_error("lock exposure", &err))?;
 
         if let (Some(pic), Some(_)) = (&self.picture, self.saved_gain) {
             // SAFETY: Locking manual gain on `IAMVideoProcAmp`.
             unsafe { pic.Set(VideoProcAmp_Gain.0, gain, VideoProcAmp_Flags_Manual.0) }
-                .map_err(|err| CameraError::from_win("lock gain", &err))?;
+                .map_err(|err| win_camera_error("lock gain", &err))?;
         }
         Ok(())
     }
 
-    fn mean_linear_y(&self, frames: usize, cancel: &AtomicBool) -> Result<f64, CameraError> {
-        for _ in 0..FRAMES_AFTER_CHANGE {
-            self.read_frame(cancel)?;
-        }
-        let mut total = 0.0;
-        for _ in 0..frames {
-            total += self.read_frame(cancel)?;
-        }
-        Ok(total / frames.max(1) as f64)
-    }
-
-    fn read_frames(&self, count: usize, cancel: &AtomicBool) -> Result<Vec<f64>, CameraError> {
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.read_frame(cancel)?);
-        }
-        Ok(out)
-    }
-
-    fn read_frame(&self, cancel: &AtomicBool) -> Result<f64, CameraError> {
-        let table = linear_table();
+    fn read_frame(&mut self, cancel: &AtomicBool) -> Result<f64, CameraError> {
         let stream_index =
             u32::try_from(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0).unwrap_or(0xFFFF_FFFC);
 
@@ -594,7 +378,7 @@ impl CameraSession {
                 self.reader
                     .ReadSample(stream_index, 0, None, None, None, Some(&raw mut sample))
             }
-            .map_err(|err| CameraError::from_win("read camera frame", &err))?;
+            .map_err(|err| win_camera_error("read camera frame", &err))?;
 
             let Some(sample) = sample else {
                 continue;
@@ -602,19 +386,19 @@ impl CameraSession {
 
             // SAFETY: Converting sample to a contiguous media buffer and locking its bytes.
             let buffer = unsafe { sample.ConvertToContiguousBuffer() }
-                .map_err(|err| CameraError::from_win("convert camera buffer", &err))?;
+                .map_err(|err| win_camera_error("convert camera buffer", &err))?;
             let mut data_ptr = std::ptr::null_mut();
             let mut current_len = 0_u32;
             // SAFETY: Locking `buffer` yields a valid pointer for `current_len` bytes until `Unlock`.
             unsafe { buffer.Lock(&raw mut data_ptr, None, Some(&raw mut current_len)) }
-                .map_err(|err| CameraError::from_win("lock camera buffer", &err))?;
+                .map_err(|err| win_camera_error("lock camera buffer", &err))?;
 
             let mean = if data_ptr.is_null() || current_len == 0 {
                 0.0
             } else {
                 // SAFETY: `buffer.Lock` guarantees `data_ptr` is readable for `current_len` bytes.
                 let pixels = unsafe { std::slice::from_raw_parts(data_ptr, current_len as usize) };
-                mean_bgrx_linear_luma(pixels, table)
+                mean_bgrx_linear_luma(pixels)
             };
 
             // SAFETY: Always unlock after `Lock` succeeded.
@@ -660,7 +444,7 @@ fn enumerate_devices() -> Result<Vec<IMFActivate>, CameraError> {
     let mut query: Option<IMFAttributes> = None;
     // SAFETY: Creating a Media Foundation attribute store for video-capture enumeration.
     unsafe { MFCreateAttributes(&raw mut query, 2) }
-        .map_err(|err| CameraError::from_win("create camera query attributes", &err))?;
+        .map_err(|err| win_camera_error("create camera query attributes", &err))?;
     let query =
         query.ok_or_else(|| CameraError::BusyOrFailed("null attribute store".to_owned()))?;
 
@@ -671,13 +455,13 @@ fn enumerate_devices() -> Result<Vec<IMFActivate>, CameraError> {
             &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
         )
     }
-    .map_err(|err| CameraError::from_win("configure camera query", &err))?;
+    .map_err(|err| win_camera_error("configure camera query", &err))?;
 
     let mut raw_list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut count = 0_u32;
     // SAFETY: `MFEnumDeviceSources` allocates an array of `count` `IMFActivate` pointers via CoTaskMem.
     unsafe { MFEnumDeviceSources(&query, &raw mut raw_list, &raw mut count) }
-        .map_err(|err| CameraError::from_win("enumerate cameras", &err))?;
+        .map_err(|err| win_camera_error("enumerate cameras", &err))?;
 
     let mut result = Vec::with_capacity(count as usize);
     if !raw_list.is_null() {
@@ -726,27 +510,27 @@ fn create_rgb32_reader(source: &IMFMediaSource) -> Result<IMFSourceReader, Camer
     let mut attrs: Option<IMFAttributes> = None;
     // SAFETY: Creating attributes for the Media Foundation source reader.
     unsafe { MFCreateAttributes(&raw mut attrs, 2) }
-        .map_err(|err| CameraError::from_win("create reader attributes", &err))?;
+        .map_err(|err| win_camera_error("create reader attributes", &err))?;
     let attrs = attrs.ok_or_else(|| CameraError::BusyOrFailed("null reader attrs".to_owned()))?;
     // SAFETY: Enables color conversion from YUY2/NV12/MJPEG to RGB32.
     unsafe { attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1) }
-        .map_err(|err| CameraError::from_win("enable video processing", &err))?;
+        .map_err(|err| win_camera_error("enable video processing", &err))?;
 
     // SAFETY: Creating a source reader on the active `IMFMediaSource`.
     let reader = unsafe { MFCreateSourceReaderFromMediaSource(source, &attrs) }
-        .map_err(|err| CameraError::from_win("open camera stream", &err))?;
+        .map_err(|err| win_camera_error("open camera stream", &err))?;
 
     // SAFETY: Creating output media type requesting RGB32 video.
     let output: IMFMediaType = unsafe { MFCreateMediaType() }
-        .map_err(|err| CameraError::from_win("create output media type", &err))?;
+        .map_err(|err| win_camera_error("create output media type", &err))?;
     // SAFETY: Configuring RGB32 video output type.
     unsafe {
         output
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-            .map_err(|err| CameraError::from_win("set video major type", &err))?;
+            .map_err(|err| win_camera_error("set video major type", &err))?;
         output
             .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)
-            .map_err(|err| CameraError::from_win("set RGB32 subtype", &err))?;
+            .map_err(|err| win_camera_error("set RGB32 subtype", &err))?;
     }
 
     let sizes = native_frame_sizes(&reader);
@@ -760,7 +544,7 @@ fn create_rgb32_reader(source: &IMFMediaSource) -> Result<IMFSourceReader, Camer
     let stream_index = u32::try_from(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0).unwrap_or(0xFFFF_FFFC);
     // SAFETY: Selecting RGB32 output on the first video stream.
     unsafe { reader.SetCurrentMediaType(stream_index, None, &output) }
-        .map_err(|err| CameraError::from_win("set RGB32 output format", &err))?;
+        .map_err(|err| win_camera_error("set RGB32 output format", &err))?;
 
     Ok(reader)
 }
@@ -828,7 +612,7 @@ fn get_proc_control(ctrl: &IAMVideoProcAmp, property: i32) -> Option<(i32, i32)>
         .map(|()| (value, flags))
 }
 
-fn manual_proc_range(ctrl: &IAMVideoProcAmp, property: i32) -> Option<ControlRange> {
+fn proc_range_raw(ctrl: &IAMVideoProcAmp, property: i32) -> Option<(i32, i32, i32, i32)> {
     let mut min = 0_i32;
     let mut max = 0_i32;
     let mut step = 0_i32;
@@ -845,65 +629,6 @@ fn manual_proc_range(ctrl: &IAMVideoProcAmp, property: i32) -> Option<ControlRan
             &raw mut flags,
         )
     }
-    .ok()?;
-    if (flags & VideoProcAmp_Flags_Manual.0) != 0 && max > min {
-        ControlRange::new(min, max, step).ok()
-    } else {
-        None
-    }
-}
-
-fn has_auto_only_proc(ctrl: &IAMVideoProcAmp, property: i32) -> bool {
-    let mut min = 0_i32;
-    let mut max = 0_i32;
-    let mut step = 0_i32;
-    let mut default = 0_i32;
-    let mut flags = 0_i32;
-    // SAFETY: Querying supported range flags from `IAMVideoProcAmp`.
-    if unsafe {
-        ctrl.GetRange(
-            property,
-            &raw mut min,
-            &raw mut max,
-            &raw mut step,
-            &raw mut default,
-            &raw mut flags,
-        )
-    }
-    .is_err()
-    {
-        return false;
-    }
-    (flags & VideoProcAmp_Flags_Auto.0) != 0 && (flags & VideoProcAmp_Flags_Manual.0) == 0
-}
-
-fn mean_bgrx_linear_luma(pixels: &[u8], table: &[f64; 256]) -> f64 {
-    let mut sum = 0.0;
-    let mut count = 0_usize;
-    let mut idx = 0_usize;
-    while idx + 2 < pixels.len() {
-        let b = table[usize::from(pixels[idx])];
-        let g = table[usize::from(pixels[idx + 1])];
-        let r = table[usize::from(pixels[idx + 2])];
-        sum += 0.0722 * b + 0.7152 * g + 0.2126 * r;
-        count += 1;
-        idx += PIXEL_STRIDE_BYTES;
-    }
-    if count == 0 { 0.0 } else { sum / count as f64 }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn linear_luma_matches_rec709_endpoints() {
-        let table = linear_table();
-        let black = vec![0_u8; 32];
-        assert!(mean_bgrx_linear_luma(&black, table).abs() < 1e-12);
-
-        // BGRX white pixels
-        let white = vec![255_u8; 32];
-        assert!((mean_bgrx_linear_luma(&white, table) - 1.0).abs() < 1e-9);
-    }
+    .ok()
+    .map(|()| (min, max, step, flags))
 }

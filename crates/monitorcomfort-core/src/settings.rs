@@ -156,18 +156,22 @@ impl CameraLightSettings {
     /// Records that a reading expected from `expected_id` came from `used_id`, keeping the calibration.
     #[must_use]
     pub fn after_reading_with(&self, expected_id: Option<&str>, used_id: &str) -> Self {
-        let matches = match (self.camera_id.as_deref(), expected_id) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            (None, None) => true,
-            _ => false,
-        };
-        if matches && self.response.is_some() {
+        if same_optional_id(self.camera_id.as_deref(), expected_id) && self.response.is_some() {
             let mut next = self.clone();
             next.camera_id = Some(used_id.to_owned());
             next
         } else {
             self.clone()
         }
+    }
+}
+
+/// Case-insensitive comparison for optional camera or monitor IDs.
+pub fn same_optional_id(left: Option<&str>, right: Option<&str>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (None, None) => true,
+        _ => false,
     }
 }
 

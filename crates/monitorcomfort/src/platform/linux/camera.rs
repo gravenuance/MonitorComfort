@@ -1,31 +1,30 @@
 use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use monitorcomfort_core::ambient::{
-    CameraChoice, CameraDevice, CameraLimits, CameraSetting, ControlRange, FrameSize,
-    LockedMetering,
-};
-use tracing::{debug, info, warn};
+use monitorcomfort_core::ambient::{CameraDevice, CameraLimits, ControlRange, FrameSize};
+use tracing::warn;
 use v4l::Format;
 use v4l::buffer::Type as BufferType;
 use v4l::capability::Flags as CapFlags;
 use v4l::context;
-use v4l::control::{self, Control, Description as ControlDesc, Flags as CtrlFlags, Value};
+use v4l::control::{Control, Description as ControlDesc, Flags as CtrlFlags, Value};
 use v4l::device::Device;
 use v4l::format::FourCC;
 use v4l::io::mmap::Stream as MmapStream;
 use v4l::io::traits::CaptureStream;
 use v4l::video::Capture;
 
+use crate::platform::camera_common::{
+    CameraError, CameraStreamOps, finish_camera_action, mean_bgr24_linear_luma,
+    mean_rgb24_linear_luma, mean_yuyv_linear_luma, measure_stream, missing_camera_result,
+    open_first_usable_session, probe_stream, sweep_stream,
+};
 use crate::platform::linux_protocol::{
-    exposure_100us_to_log2, exposure_log2_to_100us, mean_bgr24_linear_luma, mean_rgb24_linear_luma,
-    mean_yuyv_linear_luma, v4l2_exposure_range_to_log2,
+    exposure_100us_to_log2, exposure_log2_to_100us, v4l2_exposure_range_to_log2,
 };
-use crate::platform::{
-    CameraMeterBackend, CameraProbe, CameraProbeStep, CameraSample, CameraSweeps, MeterResult,
-};
+use crate::platform::{CameraMeterBackend, CameraProbe, CameraSample, CameraSweeps, MeterResult};
 
 // Standard Linux UAPI V4L2 control IDs (`linux/v4l2-controls.h`).
 const V4L2_CID_AUTO_WHITE_BALANCE: u32 = 0x0098_090C;
@@ -38,13 +37,10 @@ const V4L2_EXPOSURE_AUTO: i64 = 0;
 const V4L2_EXPOSURE_MANUAL: i64 = 1;
 const V4L2_EXPOSURE_APERTURE_PRIORITY: i64 = 3;
 
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
-const SETTLED_FOR: Duration = Duration::from_secs(1);
-const MINIMUM_SETTLE: Duration = Duration::from_secs(2);
 const FRAME_POLL_TIMEOUT: Duration = Duration::from_millis(250);
-const FRAMES_AFTER_CHANGE: usize = 4;
-const FRAMES_AVERAGED: usize = 8;
 const MAXIMUM_EMPTY_READS: usize = 60;
+const LINUX_ACCESS_DENIED_MESSAGE: &str =
+    "Camera permission denied. Ensure your user is in the video group.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PixelEncoding {
@@ -53,42 +49,10 @@ enum PixelEncoding {
     Bgr24,
 }
 
-#[derive(Debug)]
-enum CameraError {
-    NotSupported(String),
-    AccessDenied(String),
-    BusyOrFailed(String),
-    Cancelled,
-}
-
-impl std::fmt::Display for CameraError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotSupported(detail)
-            | Self::AccessDenied(detail)
-            | Self::BusyOrFailed(detail) => f.write_str(detail),
-            Self::Cancelled => f.write_str("cancelled"),
-        }
-    }
-}
-
-impl CameraError {
-    fn from_io(action: &str, err: &io::Error) -> Self {
-        match err.kind() {
-            io::ErrorKind::PermissionDenied => Self::AccessDenied(format!("{action}: {err}")),
-            _ => Self::BusyOrFailed(format!("{action}: {err}")),
-        }
-    }
-
-    fn user_message(&self) -> String {
-        match self {
-            Self::NotSupported(_) => "This camera can't be used as a light meter.".to_owned(),
-            Self::AccessDenied(_) => {
-                "Camera permission denied. Ensure your user is in the video group.".to_owned()
-            }
-            Self::BusyOrFailed(_) => "Camera busy or unavailable.".to_owned(),
-            Self::Cancelled => "Camera reading cancelled.".to_owned(),
-        }
+fn io_camera_error(action: &str, err: &io::Error) -> CameraError {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied => CameraError::AccessDenied(format!("{action}: {err}")),
+        _ => CameraError::BusyOrFailed(format!("{action}: {err}")),
     }
 }
 
@@ -111,40 +75,27 @@ impl LinuxCameraMeter {
         work: F,
     ) -> MeterResult<T>
     where
-        F: FnOnce(&mut V4l2Session) -> Result<T, CameraError>,
+        F: FnOnce(&mut ActiveV4l2Stream<'_>) -> Result<T, CameraError>,
     {
         let _lock = self
             .gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut session = match V4l2Session::open(camera_id) {
+        let session = match V4l2Session::open(camera_id) {
             Ok(Some(session)) => session,
-            Ok(None) => {
-                let message = if camera_id.is_none() {
-                    "No camera found."
-                } else {
-                    "The calibrated camera isn't connected."
-                };
-                return MeterResult::err(message);
-            }
+            Ok(None) => return missing_camera_result(camera_id),
             Err(err) => {
                 warn!(action, error = %err, "Could not open V4L2 camera");
-                return MeterResult::err(err.user_message());
+                return MeterResult::err(err.user_message(LINUX_ACCESS_DENIED_MESSAGE));
             }
         };
 
         let device = session.info.clone();
-        match work(&mut session) {
-            Ok(value) => {
-                debug!(camera = %device.name, action, "V4L2 camera action complete");
-                MeterResult::ok(value, Some(device))
-            }
-            Err(err) => {
-                warn!(camera = %device.name, action, error = %err, "V4L2 camera action failed");
-                MeterResult::err(err.user_message())
-            }
-        }
+        let outcome = session
+            .start_stream()
+            .and_then(|mut active| work(&mut active));
+        finish_camera_action(device, action, LINUX_ACCESS_DENIED_MESSAGE, outcome)
     }
 }
 
@@ -164,12 +115,14 @@ impl CameraMeterBackend for LinuxCameraMeter {
     }
 
     fn measure(&self, camera_id: Option<&str>, cancel: &AtomicBool) -> MeterResult<CameraSample> {
-        self.run_with_session(camera_id, "measure", |session| session.measure(cancel))
+        self.run_with_session(camera_id, "measure", |stream| {
+            measure_stream(stream, cancel)
+        })
     }
 
     fn sweep(&self, camera_id: Option<&str>, cancel: &AtomicBool) -> MeterResult<CameraSweeps> {
-        self.run_with_session(camera_id, "measure response of", |session| {
-            session.sweep(cancel)
+        self.run_with_session(camera_id, "measure response of", |stream| {
+            sweep_stream(stream, cancel)
         })
     }
 
@@ -179,8 +132,8 @@ impl CameraMeterBackend for LinuxCameraMeter {
         frames_per_step: usize,
         cancel: &AtomicBool,
     ) -> MeterResult<CameraProbe> {
-        self.run_with_session(camera_id, "probe", |session| {
-            session.probe(frames_per_step, cancel)
+        self.run_with_session(camera_id, "probe", |stream| {
+            probe_stream(stream, frames_per_step, cancel)
         })
     }
 }
@@ -201,37 +154,22 @@ struct V4l2Session {
     saved_wb_temp: Option<Control>,
 }
 
+struct ActiveV4l2Stream<'a> {
+    session: &'a V4l2Session,
+    stream: MmapStream<'a>,
+}
+
 impl V4l2Session {
     fn open(chosen_id: Option<&str>) -> Result<Option<Self>, CameraError> {
         let all_devices = enumerate_capture_devices();
-        let candidates = CameraChoice::candidates(&all_devices, chosen_id);
-
-        let mut last_error: Option<CameraError> = None;
-        for candidate in candidates {
-            match Self::open_device(candidate.clone()) {
-                Ok(session) => return Ok(Some(session)),
-                Err(CameraError::NotSupported(reason)) => {
-                    info!(
-                        camera_name = %candidate.name,
-                        camera_id = %candidate.id,
-                        reason = %reason,
-                        "Skipping V4L2 camera without manual exposure"
-                    );
-                    last_error = Some(CameraError::NotSupported(reason));
-                }
-                Err(err) => return Err(err),
-            }
-        }
-
-        if let Some(err) = last_error {
-            return Err(err);
-        }
-        Ok(None)
+        open_first_usable_session(&all_devices, chosen_id, |candidate| {
+            Self::open_device(candidate.clone())
+        })
     }
 
     fn open_device(info: CameraDevice) -> Result<Self, CameraError> {
         let device =
-            Device::with_path(&info.id).map_err(|err| CameraError::from_io("open camera", &err))?;
+            Device::with_path(&info.id).map_err(|err| io_camera_error("open camera", &err))?;
 
         let controls = device.query_controls().map_err(|_| {
             CameraError::NotSupported("The camera reports no V4L2 controls.".to_owned())
@@ -314,167 +252,21 @@ impl V4l2Session {
         })
     }
 
-    fn start_stream(&self) -> Result<MmapStream<'_>, CameraError> {
+    fn start_stream(&self) -> Result<ActiveV4l2Stream<'_>, CameraError> {
         let mut stream = MmapStream::with_buffers(&self.device, BufferType::VideoCapture, 4)
-            .map_err(|err| CameraError::from_io("start camera stream", &err))?;
+            .map_err(|err| io_camera_error("start camera stream", &err))?;
         stream.set_timeout(FRAME_POLL_TIMEOUT);
-        Ok(stream)
-    }
-
-    fn measure(&mut self, cancel: &AtomicBool) -> Result<CameraSample, CameraError> {
-        let mut stream = self.start_stream()?;
-        let (exposure, gain, white_balance) = self.settle(&mut stream, cancel)?;
-        let mut read_error: Option<CameraError> = None;
-
-        let (setting, mean_y) =
-            LockedMetering::measure(self.limits, CameraSetting::new(exposure, gain), |setting| {
-                if read_error.is_some() {
-                    return 0.0;
-                }
-                if let Err(err) = self.lock_exposure_gain(setting.exposure_log2, setting.gain) {
-                    read_error = Some(err);
-                    return 0.0;
-                }
-                match self.mean_linear_y(&mut stream, FRAMES_AVERAGED, cancel) {
-                    Ok(y) => y,
-                    Err(err) => {
-                        read_error = Some(err);
-                        0.0
-                    }
-                }
-            });
-
-        if let Some(err) = read_error {
-            return Err(err);
-        }
-        Ok(CameraSample {
-            exposure_log2: setting.exposure_log2,
-            gain: setting.gain,
-            white_balance_kelvin: white_balance,
-            mean_linear_y: mean_y,
+        Ok(ActiveV4l2Stream {
+            session: self,
+            stream,
         })
-    }
-
-    fn sweep(&mut self, cancel: &AtomicBool) -> Result<CameraSweeps, CameraError> {
-        let mut stream = self.start_stream()?;
-        let (settled_exposure, _, _) = self.settle(&mut stream, cancel)?;
-        let exp_range = self.limits.exposure;
-
-        let mid_gain = self.limits.metering_gain();
-        let mut exposures = Vec::new();
-        let longest = exp_range.max().min(settled_exposure + 2 * exp_range.step());
-        let mut exposure = exp_range.snap(settled_exposure - 5 * exp_range.step());
-        while exposure <= longest {
-            self.lock_exposure_gain(exposure, mid_gain)?;
-            let y = self.mean_linear_y(&mut stream, FRAMES_AVERAGED / 2, cancel)?;
-            exposures.push((exposure, y));
-            match exposure.checked_add(exp_range.step()) {
-                Some(next) if next > exposure => exposure = next,
-                _ => break,
-            }
-        }
-
-        let gain_exposure = exp_range.snap(settled_exposure - 1);
-        let mut gains = Vec::new();
-        for gain in self.limits.gain_ladder(8).unwrap_or_default() {
-            self.lock_exposure_gain(gain_exposure, gain)?;
-            let y = self.mean_linear_y(&mut stream, FRAMES_AVERAGED / 2, cancel)?;
-            gains.push((gain, y));
-        }
-
-        Ok(CameraSweeps {
-            exposure: exposures,
-            gain: gains,
-        })
-    }
-
-    fn probe(
-        &mut self,
-        frames_per_step: usize,
-        cancel: &AtomicBool,
-    ) -> Result<CameraProbe, CameraError> {
-        let mut stream = self.start_stream()?;
-        let (exposure, gain, _) = self.settle(&mut stream, cancel)?;
-        let settled_y = self.read_frames(&mut stream, (frames_per_step / 2).max(1), cancel)?;
-
-        self.lock_exposure_gain(exposure, gain)?;
-        let mut steps = vec![CameraProbeStep {
-            exposure_log2: exposure,
-            gain,
-            frames_y: self.read_frames(&mut stream, frames_per_step, cancel)?,
-        }];
-
-        let gain_exposure = self.limits.exposure.snap(exposure - 1);
-        let mut gains = self.limits.gain_ladder(4).unwrap_or_default();
-        let reversed: Vec<i32> = gains.iter().rev().skip(1).copied().collect();
-        gains.extend(reversed);
-
-        for g in gains {
-            self.lock_exposure_gain(gain_exposure, g)?;
-            steps.push(CameraProbeStep {
-                exposure_log2: gain_exposure,
-                gain: g,
-                frames_y: self.read_frames(&mut stream, frames_per_step, cancel)?,
-            });
-        }
-
-        Ok(CameraProbe {
-            settled_exposure_log2: exposure,
-            settled_gain: gain,
-            settled_frames_y: settled_y,
-            steps,
-        })
-    }
-
-    fn settle(
-        &self,
-        stream: &mut MmapStream<'_>,
-        cancel: &AtomicBool,
-    ) -> Result<(i32, i32, Option<i32>), CameraError> {
-        let _ = self.device.set_control(Control {
-            id: V4L2_CID_EXPOSURE_AUTO,
-            value: Value::Integer(self.auto_exposure_value),
-        });
-        if let Some(ref auto_wb) = self.saved_auto_wb {
-            let enable = match auto_wb.value {
-                Value::Boolean(_) => Value::Boolean(true),
-                _ => Value::Integer(1),
-            };
-            let _ = self.device.set_control(Control {
-                id: V4L2_CID_AUTO_WHITE_BALANCE,
-                value: enable,
-            });
-        }
-
-        let start = Instant::now();
-        let mut last: Option<(i32, i32, Option<i32>)> = None;
-        let mut stable_since = Duration::ZERO;
-
-        while start.elapsed() < SETTLE_TIMEOUT {
-            self.read_frame(stream, cancel)?;
-            let exp_log2 = self.exposure_log2_now()?;
-            let gain = self.gain_now()?;
-            let wb = self.white_balance_now();
-            let current = (exp_log2, gain, wb);
-
-            if last != Some(current) {
-                last = Some(current);
-                stable_since = start.elapsed();
-            } else if start.elapsed().saturating_sub(stable_since) >= SETTLED_FOR
-                && start.elapsed() >= MINIMUM_SETTLE
-            {
-                break;
-            }
-        }
-
-        last.ok_or_else(|| CameraError::NotSupported("The camera delivered no frames.".to_owned()))
     }
 
     fn exposure_log2_now(&self) -> Result<i32, CameraError> {
         let ctrl = self
             .device
             .control(V4L2_CID_EXPOSURE_ABSOLUTE)
-            .map_err(|err| CameraError::from_io("read camera exposure", &err))?;
+            .map_err(|err| io_camera_error("read camera exposure", &err))?;
         let Value::Integer(units) = ctrl.value else {
             return Err(CameraError::BusyOrFailed(
                 "unexpected exposure control value type".to_owned(),
@@ -492,7 +284,7 @@ impl V4l2Session {
         let ctrl = self
             .device
             .control(V4L2_CID_GAIN)
-            .map_err(|err| CameraError::from_io("read camera gain", &err))?;
+            .map_err(|err| io_camera_error("read camera gain", &err))?;
         match ctrl.value {
             Value::Integer(v) => Ok(v as i32),
             _ => Ok(0),
@@ -511,78 +303,78 @@ impl V4l2Session {
             _ => None,
         }
     }
+}
 
-    fn lock_exposure_gain(&self, exposure_log2: i32, gain: i32) -> Result<(), CameraError> {
-        self.device
+impl CameraStreamOps for ActiveV4l2Stream<'_> {
+    fn limits(&self) -> CameraLimits {
+        self.session.limits
+    }
+
+    fn enable_auto(&mut self) {
+        let _ = self.session.device.set_control(Control {
+            id: V4L2_CID_EXPOSURE_AUTO,
+            value: Value::Integer(self.session.auto_exposure_value),
+        });
+        if let Some(ref auto_wb) = self.session.saved_auto_wb {
+            let enable = match auto_wb.value {
+                Value::Boolean(_) => Value::Boolean(true),
+                _ => Value::Integer(1),
+            };
+            let _ = self.session.device.set_control(Control {
+                id: V4L2_CID_AUTO_WHITE_BALANCE,
+                value: enable,
+            });
+        }
+    }
+
+    fn read_controls(&self) -> Result<(i32, i32, Option<i32>), CameraError> {
+        let exp_log2 = self.session.exposure_log2_now()?;
+        let gain = self.session.gain_now()?;
+        let wb = self.session.white_balance_now();
+        Ok((exp_log2, gain, wb))
+    }
+
+    fn lock_exposure_gain(&mut self, exposure_log2: i32, gain: i32) -> Result<(), CameraError> {
+        self.session
+            .device
             .set_control(Control {
                 id: V4L2_CID_EXPOSURE_AUTO,
                 value: Value::Integer(V4L2_EXPOSURE_MANUAL),
             })
-            .map_err(|err| CameraError::from_io("set manual exposure mode", &err))?;
+            .map_err(|err| io_camera_error("set manual exposure mode", &err))?;
 
         let units = exposure_log2_to_100us(
             exposure_log2,
-            self.exposure_min_100us,
-            self.exposure_max_100us,
-            self.exposure_step_100us,
+            self.session.exposure_min_100us,
+            self.session.exposure_max_100us,
+            self.session.exposure_step_100us,
         );
-        self.device
+        self.session
+            .device
             .set_control(Control {
                 id: V4L2_CID_EXPOSURE_ABSOLUTE,
                 value: Value::Integer(units),
             })
-            .map_err(|err| CameraError::from_io("lock exposure", &err))?;
+            .map_err(|err| io_camera_error("lock exposure", &err))?;
 
-        if self.saved_gain.is_some() {
-            self.device
+        if self.session.saved_gain.is_some() {
+            self.session
+                .device
                 .set_control(Control {
                     id: V4L2_CID_GAIN,
                     value: Value::Integer(i64::from(gain)),
                 })
-                .map_err(|err| CameraError::from_io("lock gain", &err))?;
+                .map_err(|err| io_camera_error("lock gain", &err))?;
         }
         Ok(())
     }
 
-    fn mean_linear_y(
-        &self,
-        stream: &mut MmapStream<'_>,
-        frames: usize,
-        cancel: &AtomicBool,
-    ) -> Result<f64, CameraError> {
-        for _ in 0..FRAMES_AFTER_CHANGE {
-            self.read_frame(stream, cancel)?;
-        }
-        let mut total = 0.0;
-        for _ in 0..frames {
-            total += self.read_frame(stream, cancel)?;
-        }
-        Ok(total / frames.max(1) as f64)
-    }
-
-    fn read_frames(
-        &self,
-        stream: &mut MmapStream<'_>,
-        count: usize,
-        cancel: &AtomicBool,
-    ) -> Result<Vec<f64>, CameraError> {
-        let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(self.read_frame(stream, cancel)?);
-        }
-        Ok(out)
-    }
-
-    fn read_frame(
-        &self,
-        stream: &mut MmapStream<'_>,
-        cancel: &AtomicBool,
-    ) -> Result<f64, CameraError> {
+    fn read_frame(&mut self, cancel: &AtomicBool) -> Result<f64, CameraError> {
         for _ in 0..MAXIMUM_EMPTY_READS {
             if cancel.load(Ordering::Relaxed) {
                 return Err(CameraError::Cancelled);
             }
-            match stream.next() {
+            match self.stream.next() {
                 Ok((buf, meta)) => {
                     let used = usize::try_from(meta.bytesused)
                         .unwrap_or(buf.len())
@@ -591,7 +383,7 @@ impl V4l2Session {
                         continue;
                     }
                     let slice = &buf[..used];
-                    let luma = match self.encoding {
+                    let luma = match self.session.encoding {
                         PixelEncoding::Yuyv => mean_yuyv_linear_luma(slice),
                         PixelEncoding::Rgb24 => mean_rgb24_linear_luma(slice),
                         PixelEncoding::Bgr24 => mean_bgr24_linear_luma(slice),
@@ -599,7 +391,7 @@ impl V4l2Session {
                     return Ok(luma);
                 }
                 Err(err) if err.kind() == io::ErrorKind::TimedOut => {}
-                Err(err) => return Err(CameraError::from_io("read camera frame", &err)),
+                Err(err) => return Err(io_camera_error("read camera frame", &err)),
             }
         }
         Err(CameraError::NotSupported(
@@ -709,7 +501,7 @@ fn configure_capture_format(device: &Device) -> Result<PixelEncoding, CameraErro
     ];
 
     let formats = device.enum_formats().unwrap_or_default();
-    for (fourcc, encoding) in candidates {
+    for &(fourcc, _) in &candidates {
         if !formats.is_empty() && !formats.iter().any(|f| f.fourcc == fourcc) {
             continue;
         }
@@ -727,19 +519,10 @@ fn configure_capture_format(device: &Device) -> Result<PixelEncoding, CameraErro
             )
         });
         let requested = Format::new(width, height, fourcc);
-        if let Ok(actual) = device.set_format(&requested) {
-            if actual.fourcc == fourcc {
-                return Ok(encoding);
-            }
-            if actual.fourcc == FourCC::new(b"YUYV") {
-                return Ok(PixelEncoding::Yuyv);
-            }
-            if actual.fourcc == FourCC::new(b"RGB3") {
-                return Ok(PixelEncoding::Rgb24);
-            }
-            if actual.fourcc == FourCC::new(b"BGR3") {
-                return Ok(PixelEncoding::Bgr24);
-            }
+        if let Ok(actual) = device.set_format(&requested)
+            && let Some(&(_, encoding)) = candidates.iter().find(|&&(cc, _)| cc == actual.fourcc)
+        {
+            return Ok(encoding);
         }
     }
 

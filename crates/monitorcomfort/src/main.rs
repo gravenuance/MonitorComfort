@@ -20,12 +20,10 @@ fn main() -> ExitCode {
         }
     };
 
-    let paths = StorageLocations::for_current_user();
-
     match command {
         CliCommand::Help => {
             attach_parent_console();
-            let (settings_dir, log_dir) = match &paths {
+            let (settings_dir, log_dir) = match StorageLocations::resolve_for_current_user() {
                 Ok(p) => (
                     p.settings_directory.to_string_lossy().into_owned(),
                     p.log_directory.to_string_lossy().into_owned(),
@@ -43,7 +41,7 @@ fn main() -> ExitCode {
         _ => {}
     }
 
-    let paths = match paths {
+    let paths = match StorageLocations::for_current_user() {
         Ok(p) => p,
         Err(err) => {
             attach_parent_console();
@@ -76,7 +74,7 @@ fn main() -> ExitCode {
     }
 
     if command == CliCommand::Settings {
-        return ExitCode::from(run_settings_command(&paths) as u8);
+        return ExitCode::from(ui::run_settings_window(&paths) as u8);
     }
 
     ExitCode::from(run_host_command(command, paths) as u8)
@@ -136,10 +134,6 @@ fn run_host_command(command: CliCommand, paths: StorageLocations) -> i32 {
 
     info!(exit_code, "MonitorComfort exited");
     exit_code
-}
-
-fn run_settings_command(paths: &StorageLocations) -> i32 {
-    ui::run_settings_window(paths)
 }
 
 /// Reattaches stdout/stderr to the parent terminal on Windows release builds (`windows_subsystem = "windows"`).

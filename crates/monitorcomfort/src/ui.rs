@@ -59,6 +59,21 @@ struct SharedUiState {
     calibrating: bool,
 }
 
+impl Default for SharedUiState {
+    fn default() -> Self {
+        Self {
+            settings: ComfortSettings::default(),
+            status: ComfortStatus::initial(),
+            ambient_reading: None,
+            ambient_error: None,
+            cameras: Vec::new(),
+            previewing: false,
+            camera_busy: false,
+            calibrating: false,
+        }
+    }
+}
+
 impl SharedUiState {
     fn from_snapshot(snapshot: &DaemonSnapshot) -> Self {
         Self {
@@ -66,10 +81,7 @@ impl SharedUiState {
             status: snapshot.status.clone(),
             ambient_reading: snapshot.ambient_reading.clone(),
             ambient_error: snapshot.ambient_error.clone(),
-            cameras: Vec::new(),
-            previewing: false,
-            camera_busy: false,
-            calibrating: false,
+            ..Self::default()
         }
     }
 }
@@ -102,16 +114,7 @@ pub fn run_settings_window(paths: &StorageLocations) -> i32 {
     window.set_camera_names(cameras_model.clone().into());
     window.set_window_icon(build_window_icon());
 
-    let shared = Arc::new(Mutex::new(SharedUiState {
-        settings: ComfortSettings::default(),
-        status: ComfortStatus::initial(),
-        ambient_reading: None,
-        ambient_error: None,
-        cameras: Vec::new(),
-        previewing: false,
-        camera_busy: false,
-        calibrating: false,
-    }));
+    let shared = Arc::new(Mutex::new(SharedUiState::default()));
 
     let worker_weak = window.as_weak();
     let worker_shared = Arc::clone(&shared);
@@ -426,6 +429,49 @@ async fn handle_measure_light_cmd(
     });
 }
 
+struct CameraUiSnapshot {
+    calibration_summary: String,
+    camera_status: String,
+    selected_idx: i32,
+    has_choice: bool,
+    camera_enabled: bool,
+    camera_busy: bool,
+}
+
+impl SharedUiState {
+    fn camera_ui(&self, status_override: Option<String>) -> CameraUiSnapshot {
+        let calibration_summary = describe_calibration(self.settings.camera_light.calibration);
+        let camera_status = status_override.unwrap_or_else(|| {
+            describe_camera(
+                &self.settings.camera_light,
+                self.ambient_reading.as_ref(),
+                self.ambient_error.as_deref(),
+            )
+        });
+        let (selected_idx, has_choice) = camera_selection_state(
+            &self.cameras,
+            self.settings.camera_light.camera_id.as_deref(),
+        );
+        CameraUiSnapshot {
+            calibration_summary,
+            camera_status,
+            selected_idx,
+            has_choice,
+            camera_enabled: self.settings.camera_light.enabled,
+            camera_busy: self.camera_busy,
+        }
+    }
+}
+
+fn apply_camera_ui(win: &SettingsWindow, cam_ui: &CameraUiSnapshot, update_status: bool) {
+    win.set_calibration_summary(cam_ui.calibration_summary.as_str().into());
+    win.set_selected_camera_index(cam_ui.selected_idx);
+    win.set_has_camera_choice(cam_ui.has_choice);
+    if update_status {
+        win.set_camera_status(cam_ui.camera_status.as_str().into());
+    }
+}
+
 async fn handle_calibrate_light_cmd(
     client: &mut IpcClient,
     level: CalibrationLevel,
@@ -453,7 +499,7 @@ async fn handle_calibrate_light_cmd(
             Err(err) => Some(format!("Calibration failed: {err}")),
             _ => None,
         };
-        let (cal_summary, cam_status, cam_enabled, selected_idx, has_choice) = {
+        let cam_ui = {
             let mut guard = shared_ref
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -466,33 +512,12 @@ async fn handle_calibrate_light_cmd(
                 guard.ambient_reading = snapshot.ambient_reading;
                 guard.ambient_error = snapshot.ambient_error;
             }
-            let summary = describe_calibration(guard.settings.camera_light.calibration);
-            let status = error_msg.unwrap_or_else(|| {
-                describe_camera(
-                    &guard.settings.camera_light,
-                    guard.ambient_reading.as_ref(),
-                    guard.ambient_error.as_deref(),
-                )
-            });
-            let (selected_idx, has_choice) = camera_selection_state(
-                &guard.cameras,
-                guard.settings.camera_light.camera_id.as_deref(),
-            );
-            (
-                summary,
-                status,
-                guard.settings.camera_light.enabled,
-                selected_idx,
-                has_choice,
-            )
+            guard.camera_ui(error_msg)
         };
         win.set_camera_busy(false);
         win.set_calibrating(false);
-        win.set_camera_enabled(cam_enabled);
-        win.set_calibration_summary(cal_summary.into());
-        win.set_camera_status(cam_status.into());
-        win.set_selected_camera_index(selected_idx);
-        win.set_has_camera_choice(has_choice);
+        win.set_camera_enabled(cam_ui.camera_enabled);
+        apply_camera_ui(&win, &cam_ui, true);
     });
 }
 
@@ -509,7 +534,7 @@ fn handle_daemon_event(
                 let Some(win) = weak.upgrade() else {
                     return;
                 };
-                let (cal_summary, cam_status, is_busy, selected_idx, has_choice, settings_copy) = {
+                let (cam_ui, settings_copy) = {
                     let mut guard = shared_ref
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -520,34 +545,12 @@ fn handle_daemon_event(
                         .settings
                         .camera_light
                         .clone_from(&snapshot.settings.camera_light);
-                    let summary = describe_calibration(guard.settings.camera_light.calibration);
-                    let status = describe_camera(
-                        &guard.settings.camera_light,
-                        guard.ambient_reading.as_ref(),
-                        guard.ambient_error.as_deref(),
-                    );
-                    let (selected_idx, has_choice) = camera_selection_state(
-                        &guard.cameras,
-                        guard.settings.camera_light.camera_id.as_deref(),
-                    );
-                    (
-                        summary,
-                        status,
-                        guard.camera_busy,
-                        selected_idx,
-                        has_choice,
-                        guard.settings.clone(),
-                    )
+                    (guard.camera_ui(None), guard.settings.clone())
                 };
 
                 apply_status_to_window(&win, &snapshot.status);
                 sync_monitor_model(&win, &snapshot.status.monitors, &settings_copy);
-                win.set_calibration_summary(cal_summary.into());
-                win.set_selected_camera_index(selected_idx);
-                win.set_has_camera_choice(has_choice);
-                if !is_busy {
-                    win.set_camera_status(cam_status.into());
-                }
+                apply_camera_ui(&win, &cam_ui, !cam_ui.camera_busy);
             });
         }
         IpcEvent::CalibrationProgress { message } => {
@@ -1003,17 +1006,10 @@ fn wire_callbacks(
                     return;
                 };
                 guard.settings.camera_light = guard.settings.camera_light.with_camera(&cam.id);
-                let summary = describe_calibration(guard.settings.camera_light.calibration);
-                let status = describe_camera(
-                    &guard.settings.camera_light,
-                    guard.ambient_reading.as_ref(),
-                    guard.ambient_error.as_deref(),
-                );
-                (cam, summary, status)
+                (cam, guard.camera_ui(None))
             };
             if let Some(win) = weak.upgrade() {
-                win.set_calibration_summary(chosen.1.into());
-                win.set_camera_status(chosen.2.into());
+                apply_camera_ui(&win, &chosen.1, true);
             }
             let _ = tx.send(UiCommand::ChooseCamera(chosen.0));
         });

@@ -21,12 +21,12 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFOEXW,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW,
-    RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_BINARY, RegCloseKey, RegOpenKeyExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
 use windows::core::{BOOL, PCWSTR};
 
+use crate::platform::windows::query_reg_value;
 use crate::platform::{MonitorBackend, MonitorHandle, MonitorName};
 
 const WRITE_ATTEMPTS: usize = 3;
@@ -216,17 +216,19 @@ impl WindowsMonitorBackend {
             return;
         }
 
-        let mut physical = vec![PHYSICAL_MONITOR::default(); count as usize];
-        if handles.is_some() {
-            // SAFETY: `physical` has length `count`, matching `GetNumberOfPhysicalMonitorsFromHMONITOR`.
-            if unsafe { GetPhysicalMonitorsFromHMONITOR(hmonitor, &mut physical) }.is_err() {
+        let physical = if handles.is_some() {
+            let mut items = vec![PHYSICAL_MONITOR::default(); count as usize];
+            // SAFETY: `items` has length `count`, matching `GetNumberOfPhysicalMonitorsFromHMONITOR`.
+            if unsafe { GetPhysicalMonitorsFromHMONITOR(hmonitor, &mut items) }.is_err() {
                 return;
             }
-        }
+            Some(items)
+        } else {
+            None
+        };
 
-        for (index, item) in physical.into_iter().enumerate() {
-            let idx_u32 = u32::try_from(index).unwrap_or(u32::MAX);
-            let (mut id, name) = self.identify(&device_name, idx_u32);
+        for index in 0..count {
+            let (mut id, name) = self.identify(&device_name, index);
             if names.iter().any(|m| m.id.eq_ignore_ascii_case(&id)) {
                 id = format!("{id}-{}", names.len());
             }
@@ -235,9 +237,9 @@ impl WindowsMonitorBackend {
                 id: id.clone(),
                 name: name.clone(),
             });
-            if let Some(out) = handles.as_deref_mut() {
+            if let (Some(out), Some(items)) = (handles.as_deref_mut(), physical.as_ref()) {
                 out.push(Box::new(WindowsMonitorHandle::new(
-                    item.hPhysicalMonitor,
+                    items[index as usize].hPhysicalMonitor,
                     id,
                     name,
                     device_name.clone(),
@@ -481,50 +483,11 @@ fn read_edid_name(hardware_id: &str, instance_id: &str) -> Option<String> {
         return None;
     }
 
-    let result =
-        query_binary_value(hkey, "EDID").and_then(|edid| MonitorIdentity::name_from_edid(&edid));
+    let result = query_reg_value(hkey, "EDID", REG_BINARY)
+        .and_then(|edid| MonitorIdentity::name_from_edid(&edid));
     // SAFETY: `hkey` was opened by `RegOpenKeyExW` above and is closed once here.
     let _ = unsafe { RegCloseKey(hkey) };
     result
-}
-
-fn query_binary_value(hkey: HKEY, name: &str) -> Option<Vec<u8>> {
-    let wide_name = to_wide_null(name);
-    let mut value_type = REG_VALUE_TYPE(0);
-    let mut byte_len = 0_u32;
-
-    // SAFETY: First call queries required buffer size with null output pointer.
-    let status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(wide_name.as_ptr()),
-            None,
-            Some(&raw mut value_type),
-            None,
-            Some(&raw mut byte_len),
-        )
-    };
-    if status != ERROR_SUCCESS || value_type != REG_BINARY || byte_len == 0 || byte_len > 65_536 {
-        return None;
-    }
-
-    let mut buffer = vec![0_u8; byte_len as usize];
-    // SAFETY: `buffer` has `byte_len` writable bytes.
-    let status = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(wide_name.as_ptr()),
-            None,
-            Some(&raw mut value_type),
-            Some(buffer.as_mut_ptr()),
-            Some(&raw mut byte_len),
-        )
-    };
-    if status != ERROR_SUCCESS || value_type != REG_BINARY {
-        return None;
-    }
-    buffer.truncate(byte_len as usize);
-    Some(buffer)
 }
 
 pub(crate) fn to_wide_null(value: &str) -> Vec<u16> {

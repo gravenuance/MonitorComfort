@@ -1,6 +1,8 @@
-use chrono::{DateTime, Duration, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Duration, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
+
+use crate::clock::minutes_of_day;
 
 /// Error returned when constructing a [`GeoLocation`] with out-of-range coordinates.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -94,9 +96,8 @@ impl SolarCalculator {
     pub fn elevation<Tz: TimeZone>(instant: &DateTime<Tz>, location: GeoLocation) -> f64 {
         let utc = instant.with_timezone(&Utc);
         let (declination, equation_of_time) = Self::sun_parameters(utc);
-        let minutes_of_day = f64::from(utc.num_seconds_from_midnight()) / 60.0
-            + f64::from(utc.nanosecond()) / 60_000_000_000.0;
-        let true_solar_minutes = minutes_of_day + equation_of_time + (4.0 * location.longitude());
+        let true_solar_minutes =
+            minutes_of_day(utc.time()) + equation_of_time + (4.0 * location.longitude());
         let hour_angle = (true_solar_minutes / 4.0) - 180.0;
 
         let lat = location.latitude().to_radians();
@@ -184,7 +185,8 @@ impl SolarCalculator {
         let days_since_j2000 = (unix_seconds - Self::J2000_UNIX_SECONDS) / 86_400.0;
         let t = days_since_j2000 / 36_525.0;
 
-        let mean_longitude = Self::normalize(280.46646 + (t * (36_000.769_83 + (t * 0.000_303_2))));
+        let mean_longitude =
+            (280.46646 + (t * (36_000.769_83 + (t * 0.000_303_2)))).rem_euclid(360.0);
         let mean_anomaly = 357.52911 + (t * (35_999.050_29 - (0.000_153_7 * t)));
         let eccentricity = 0.016_708_634 - (t * (0.000_042_037 + (0.000_000_126_7 * t)));
 
@@ -213,11 +215,6 @@ impl SolarCalculator {
             .to_degrees();
 
         (declination, equation_of_time)
-    }
-
-    fn normalize(degrees: f64) -> f64 {
-        let result = degrees % 360.0;
-        if result < 0.0 { result + 360.0 } else { result }
     }
 
     fn add_minutes(base: DateTime<Utc>, minutes: f64) -> DateTime<Utc> {

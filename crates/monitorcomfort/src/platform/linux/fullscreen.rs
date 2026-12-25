@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 
-use monitorcomfort_core::context::{FullscreenCandidate, FullscreenRule, PixelRect};
+use monitorcomfort_core::context::{FullscreenRule, PixelRect};
 use tracing::debug;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrConnectionExt;
@@ -100,30 +100,14 @@ fn detect_x11_fullscreen() -> FullscreenDetection {
 
     let outputs = query_randr_outputs(&conn, root, screen);
     let (device_name, monitor_rect) = match_output(&outputs, bounds).unwrap_or_else(|| {
-        (
-            "X11".to_owned(),
-            PixelRect::new(
-                0,
-                0,
-                i32::from(screen.width_in_pixels),
-                i32::from(screen.height_in_pixels),
-            ),
-        )
+        outputs
+            .first()
+            .cloned()
+            .expect("query_randr_outputs always returns at least one output")
     });
 
     let window_class = read_wm_class(&conn, active_win).unwrap_or_default();
-    let candidate = FullscreenCandidate {
-        window: bounds,
-        monitor: monitor_rect,
-        window_class: window_class.clone(),
-        visible: true,
-        cloaked: false,
-        extended_style: 0,
-        on_primary_monitor: false,
-        shell_reports_fullscreen: has_fs_state,
-    };
-
-    let is_fullscreen = has_fs_state || FullscreenRule::is_fullscreen(&candidate);
+    let is_fullscreen = has_fs_state || FullscreenRule::covers(bounds, monitor_rect, &window_class);
     if !is_fullscreen {
         return FullscreenDetection::None;
     }

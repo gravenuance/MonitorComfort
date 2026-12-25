@@ -72,12 +72,13 @@ where
 
     while i < items.len() {
         let arg = &items[i];
+        if arg == "-V" {
+            return Ok(CliCommand::Version);
+        }
         let lower = arg.to_ascii_lowercase();
         match lower.as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
-            "-v" | "--version" if arg == "-V" || lower == "--version" => {
-                return Ok(CliCommand::Version);
-            }
+            "--version" => return Ok(CliCommand::Version),
             "--settings" => set_command(&mut command, CliCommand::Settings)?,
             "--restore" => set_command(&mut command, CliCommand::Restore)?,
             "--measure-light" => set_command(&mut command, CliCommand::MeasureLight)?,

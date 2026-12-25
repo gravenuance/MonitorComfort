@@ -13,13 +13,14 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DBT_DEVNODES_CHANGED, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, MSG, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage,
-    REGISTER_NOTIFICATION_FLAGS, RegisterClassExW, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WNDCLASSEXW,
+    GetMessageW, MSG, PBT_POWERSETTINGCHANGE, PostQuitMessage, REGISTER_NOTIFICATION_FLAGS,
+    RegisterClassExW, UnregisterClassW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY,
+    WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WNDCLASSEXW,
 };
 use windows::core::{GUID, PCWSTR};
 
 use crate::platform::windows::ddc::to_wide_null;
+use crate::platform::windows::{signal_ready, stop_window_thread};
 use crate::platform::{DisplayEvent, DisplayEventBackend};
 
 const CLASS_NAME: &str = "MonitorComfort.DisplayEvents";
@@ -63,28 +64,12 @@ impl WindowsDisplayEvents {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(mut state) = running {
-            if state.hwnd != 0 {
-                // SAFETY: `WM_CLOSE` is safely posted to the window's own thread to exit its pump.
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(state.hwnd as *mut core::ffi::c_void)),
-                        WM_CLOSE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
-            }
-            if let Some(handle) = state.thread.take() {
-                let start = std::time::Instant::now();
-                while !handle.is_finished() && start.elapsed() < STOP_TIMEOUT {
-                    thread::sleep(Duration::from_millis(20));
-                }
-                if handle.is_finished() {
-                    let _ = handle.join();
-                } else {
-                    warn!("The display event thread did not stop within 5s");
-                }
-            }
+            stop_window_thread(
+                state.hwnd,
+                state.thread.take(),
+                STOP_TIMEOUT,
+                "windows-display-events",
+            );
         }
     }
 }
@@ -238,14 +223,6 @@ fn run_window_thread(
     });
     // SAFETY: All windows of `CLASS_NAME` have been destroyed before unregistering the class.
     let _ = unsafe { UnregisterClassW(PCWSTR(class_wide.as_ptr()), Some(HINSTANCE(instance.0))) };
-}
-
-fn signal_ready(ready: &(Mutex<Option<isize>>, Condvar), hwnd: isize) {
-    let (lock, cvar) = ready;
-    *lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hwnd);
-    cvar.notify_all();
 }
 
 unsafe extern "system" fn window_proc(

@@ -4,9 +4,11 @@
 //! XDG autostart generation, and desktop session detection are compiled and unit-tested
 //! on every development platform.
 
-use std::sync::OnceLock;
-
 use monitorcomfort_core::ambient::ControlRange;
+
+pub use crate::platform::camera_common::{
+    mean_bgr24_linear_luma, mean_rgb24_linear_luma, mean_yuyv_linear_luma,
+};
 
 /// 7-bit I2C slave address for VESA DDC/CI monitors.
 pub const DDC_SLAVE_ADDR: u16 = 0x37;
@@ -90,12 +92,9 @@ pub fn build_capabilities_request_packet(offset: u16) -> [u8; 6] {
     [body[0], body[1], body[2], body[3], body[4], checksum]
 }
 
-/// Parses a DDC/CI Get VCP Feature Reply (`0x02`) buffer read from I2C slave `0x37`.
-///
-/// Expected wire format:
-/// `[source(0x6E), 0x88, 0x02, result_code(0x00), vcp_code, vcp_type, max_hi, max_lo, cur_hi, cur_lo, checksum]`
-pub fn parse_vcp_reply(buf: &[u8], expected_code: u8) -> Option<VcpReply> {
-    if buf.len() < 11 {
+/// Validates a DDC/CI display-to-host reply frame and returns its payload slice (starting at opcode).
+fn parse_ddc_reply_payload(buf: &[u8], min_payload: usize) -> Option<&[u8]> {
+    if buf.len() < 2 + min_payload + 1 {
         return None;
     }
     let len_byte = buf[1];
@@ -103,7 +102,7 @@ pub fn parse_vcp_reply(buf: &[u8], expected_code: u8) -> Option<VcpReply> {
         return None;
     }
     let payload_len = usize::from(len_byte & 0x7F);
-    if payload_len < 8 || buf.len() < 2 + payload_len + 1 {
+    if payload_len < min_payload || buf.len() < 2 + payload_len + 1 {
         return None;
     }
 
@@ -113,15 +112,25 @@ pub fn parse_vcp_reply(buf: &[u8], expected_code: u8) -> Option<VcpReply> {
         return None;
     }
 
+    Some(&buf[2..2 + payload_len])
+}
+
+/// Parses a DDC/CI Get VCP Feature Reply (`0x02`) buffer read from I2C slave `0x37`.
+///
+/// Expected wire format:
+/// `[source(0x6E), 0x88, 0x02, result_code(0x00), vcp_code, vcp_type, max_hi, max_lo, cur_hi, cur_lo, checksum]`
+pub fn parse_vcp_reply(buf: &[u8], expected_code: u8) -> Option<VcpReply> {
+    let payload = parse_ddc_reply_payload(buf, 8)?;
+
     // Payload: [opcode, result, vcp_code, vcp_type, max_hi, max_lo, cur_hi, cur_lo]
-    if buf[2] != DDC_OPCODE_VCP_REPLY || buf[3] != 0x00 || buf[4] != expected_code {
+    if payload[0] != DDC_OPCODE_VCP_REPLY || payload[1] != 0x00 || payload[2] != expected_code {
         return None;
     }
 
-    let max_value = u16::from_be_bytes([buf[6], buf[7]]);
-    let current_value = u16::from_be_bytes([buf[8], buf[9]]);
+    let max_value = u16::from_be_bytes([payload[4], payload[5]]);
+    let current_value = u16::from_be_bytes([payload[6], payload[7]]);
     Some(VcpReply {
-        code: buf[4],
+        code: payload[2],
         max_value,
         current_value,
     })
@@ -131,33 +140,17 @@ pub fn parse_vcp_reply(buf: &[u8], expected_code: u8) -> Option<VcpReply> {
 ///
 /// An empty `Vec` signals the monitor has reached the end of the capabilities string.
 pub fn parse_capabilities_reply(buf: &[u8], expected_offset: u16) -> Option<Vec<u8>> {
-    if buf.len() < 6 {
-        return None;
-    }
-    let len_byte = buf[1];
-    if (len_byte & DDC_LENGTH_MASK) == 0 {
-        return None;
-    }
-    let payload_len = usize::from(len_byte & 0x7F);
-    if payload_len < 3 || buf.len() < 2 + payload_len + 1 {
-        return None;
-    }
+    let payload = parse_ddc_reply_payload(buf, 3)?;
 
-    let packet = &buf[..2 + payload_len];
-    let checksum = buf[2 + payload_len];
-    if ddc_checksum(DDC_REPLY_CHECKSUM_SEED, packet) != checksum {
+    if payload[0] != DDC_OPCODE_CAPABILITIES_REPLY {
         return None;
     }
-
-    if buf[2] != DDC_OPCODE_CAPABILITIES_REPLY {
-        return None;
-    }
-    let reply_offset = u16::from_be_bytes([buf[3], buf[4]]);
+    let reply_offset = u16::from_be_bytes([payload[1], payload[2]]);
     if reply_offset != expected_offset {
         return None;
     }
 
-    Some(buf[5..2 + payload_len].to_vec())
+    Some(payload[3..].to_vec())
 }
 
 /// Parses an I2C bus basename such as `"i2c-4"` into its bus index `4`.
@@ -192,71 +185,6 @@ pub fn v4l2_exposure_range_to_log2(min_100us: i64, max_100us: i64) -> Option<Con
     let min_stop = exposure_100us_to_log2(min_100us.max(1))?;
     let max_stop = exposure_100us_to_log2(max_100us)?;
     ControlRange::new(min_stop, max_stop.max(min_stop), 1).ok()
-}
-
-static LINEAR_FROM_SRGB: OnceLock<[f64; 256]> = OnceLock::new();
-
-fn linear_table() -> &'static [f64; 256] {
-    LINEAR_FROM_SRGB.get_or_init(|| {
-        let mut table = [0.0_f64; 256];
-        for (i, slot) in table.iter_mut().enumerate() {
-            let c = f64::from(u8::try_from(i).unwrap_or(0)) / 255.0;
-            *slot = if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            };
-        }
-        table
-    })
-}
-
-/// Computes mean linear luma from a packed `YUYV` (4:2:2) buffer (`[Y0, U, Y1, V, ...]`), subsampled by 4 pixels.
-pub fn mean_yuyv_linear_luma(bytes: &[u8]) -> f64 {
-    let table = linear_table();
-    let mut sum = 0.0_f64;
-    let mut count = 0_usize;
-    let mut i = 0_usize;
-    while i + 1 < bytes.len() {
-        sum += table[usize::from(bytes[i])];
-        count += 1;
-        i += 8;
-    }
-    if count == 0 { 0.0 } else { sum / count as f64 }
-}
-
-/// Computes mean Rec. 709 linear luminance from an `RGB24` buffer (`[R, G, B, ...]`), subsampled by 4 pixels.
-pub fn mean_rgb24_linear_luma(bytes: &[u8]) -> f64 {
-    let table = linear_table();
-    let mut sum = 0.0_f64;
-    let mut count = 0_usize;
-    let mut i = 0_usize;
-    while i + 2 < bytes.len() {
-        let r = table[usize::from(bytes[i])];
-        let g = table[usize::from(bytes[i + 1])];
-        let b = table[usize::from(bytes[i + 2])];
-        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        count += 1;
-        i += 12;
-    }
-    if count == 0 { 0.0 } else { sum / count as f64 }
-}
-
-/// Computes mean Rec. 709 linear luminance from a `BGR24` buffer (`[B, G, R, ...]`), subsampled by 4 pixels.
-pub fn mean_bgr24_linear_luma(bytes: &[u8]) -> f64 {
-    let table = linear_table();
-    let mut sum = 0.0_f64;
-    let mut count = 0_usize;
-    let mut i = 0_usize;
-    while i + 2 < bytes.len() {
-        let b = table[usize::from(bytes[i])];
-        let g = table[usize::from(bytes[i + 1])];
-        let r = table[usize::from(bytes[i + 2])];
-        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        count += 1;
-        i += 12;
-    }
-    if count == 0 { 0.0 } else { sum / count as f64 }
 }
 
 /// Returns true when `path` points inside a local Cargo build output folder that shouldn't be registered for autostart.

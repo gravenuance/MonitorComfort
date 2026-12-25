@@ -29,6 +29,7 @@ use windows::core::{BOOL, PCWSTR};
 use crate::controller::{ComfortStatus, ControllerState, describe_status};
 use crate::icon;
 use crate::platform::windows::ddc::to_wide_null;
+use crate::platform::windows::{signal_ready, stop_window_thread};
 use crate::platform::{TrayController, TrayEvent};
 
 const TRAY_CLASS_NAME: &str = "MonitorComfort.TrayWindow";
@@ -179,33 +180,12 @@ impl TrayController for WindowsTray {
             *guard = 0;
             h
         };
-        if hwnd != 0 {
-            // SAFETY: Posting `WM_CLOSE` causes the tray thread to remove the icon and exit its loop.
-            let _ = unsafe {
-                PostMessageW(
-                    Some(HWND(hwnd as *mut core::ffi::c_void)),
-                    WM_CLOSE,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
-        }
-        if let Some(handle) = self
+        let handle = self
             .thread
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
-            let start = std::time::Instant::now();
-            while !handle.is_finished() && start.elapsed() < STOP_TIMEOUT {
-                thread::sleep(Duration::from_millis(20));
-            }
-            if handle.is_finished() {
-                let _ = handle.join();
-            } else {
-                warn!("Windows tray thread did not stop within 5s");
-            }
-        }
+            .take();
+        stop_window_thread(hwnd, handle, STOP_TIMEOUT, "windows-tray");
     }
 }
 
@@ -306,14 +286,6 @@ fn run_tray_thread(
     });
     // SAFETY: Window destroyed; unregistering class.
     let _ = unsafe { UnregisterClassW(PCWSTR(class_wide.as_ptr()), Some(HINSTANCE(instance.0))) };
-}
-
-fn signal_ready(ready: &(Mutex<Option<isize>>, Condvar), hwnd: isize) {
-    let (lock, cvar) = ready;
-    *lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hwnd);
-    cvar.notify_all();
 }
 
 unsafe extern "system" fn tray_window_proc(

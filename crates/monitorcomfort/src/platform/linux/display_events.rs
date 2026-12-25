@@ -55,8 +55,20 @@ fn run_event_loop(tx: &mpsc::UnboundedSender<DisplayEvent>) {
 }
 
 async fn watch_dbus_signals(tx: &mpsc::UnboundedSender<DisplayEvent>) {
-    let mut sleep_stream = connect_sleep_stream().await;
-    let mut mutter_stream = connect_mutter_stream().await;
+    let mut sleep_stream = connect_signal_stream(
+        Connection::system().await,
+        "org.freedesktop.login1.Manager",
+        "PrepareForSleep",
+        "/org/freedesktop/login1",
+    )
+    .await;
+    let mut mutter_stream = connect_signal_stream(
+        Connection::session().await,
+        "org.gnome.Mutter.DisplayConfig",
+        "MonitorsChanged",
+        "/org/gnome/Mutter/DisplayConfig",
+    )
+    .await;
 
     if sleep_stream.is_none() && mutter_stream.is_none() {
         debug!("No Linux D-Bus display/sleep signal streams available");
@@ -100,51 +112,31 @@ async fn watch_dbus_signals(tx: &mpsc::UnboundedSender<DisplayEvent>) {
     }
 }
 
-async fn connect_sleep_stream() -> Option<MessageStream> {
-    let conn = match Connection::system().await {
+async fn connect_signal_stream(
+    conn: zbus::Result<Connection>,
+    interface: &str,
+    member: &str,
+    path: &str,
+) -> Option<MessageStream> {
+    let conn = match conn {
         Ok(conn) => conn,
         Err(err) => {
-            debug!(error = %err, "System D-Bus unavailable for PrepareForSleep monitoring");
+            debug!(interface, member, error = %err, "D-Bus unavailable for signal monitoring");
             return None;
         }
     };
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
-        .interface("org.freedesktop.login1.Manager")
-        .member("PrepareForSleep")
-        .path("/org/freedesktop/login1")
+        .interface(interface)
+        .member(member)
+        .path(path)
         .build()
         .ok()?;
 
     match MessageStream::for_match_rule(rule, &conn, None).await {
         Ok(stream) => Some(stream),
         Err(err) => {
-            debug!(error = %err, "Could not subscribe to login1 PrepareForSleep");
-            None
-        }
-    }
-}
-
-async fn connect_mutter_stream() -> Option<MessageStream> {
-    let conn = match Connection::session().await {
-        Ok(conn) => conn,
-        Err(err) => {
-            debug!(error = %err, "Session D-Bus unavailable for Mutter DisplayConfig monitoring");
-            return None;
-        }
-    };
-    let rule = MatchRule::builder()
-        .msg_type(MessageType::Signal)
-        .interface("org.gnome.Mutter.DisplayConfig")
-        .member("MonitorsChanged")
-        .path("/org/gnome/Mutter/DisplayConfig")
-        .build()
-        .ok()?;
-
-    match MessageStream::for_match_rule(rule, &conn, None).await {
-        Ok(stream) => Some(stream),
-        Err(err) => {
-            debug!(error = %err, "Could not subscribe to Mutter MonitorsChanged");
+            debug!(interface, member, error = %err, "Could not subscribe to D-Bus signal");
             None
         }
     }

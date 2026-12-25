@@ -76,7 +76,7 @@ pub fn describe_status(status: &ComfortStatus) -> String {
     match status.state {
         ControllerState::Starting => "Starting…".to_owned(),
         ControllerState::Paused => match status.paused_until {
-            Some(until) if until.timestamp() > 250_000_000_000 => "Paused".to_owned(),
+            Some(until) if until == DateTime::<Utc>::MAX_UTC => "Paused".to_owned(),
             Some(until) => {
                 let local = until.with_timezone(&Local);
                 format!("Paused until {}", local.format("%H:%M"))

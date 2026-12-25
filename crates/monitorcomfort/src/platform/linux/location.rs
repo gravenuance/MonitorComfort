@@ -137,7 +137,7 @@ async fn wait_for_location(
     updates: &mut MessageStream,
 ) -> Result<GeoLocation, LocationLookupError> {
     if let Ok(existing) =
-        get_object_path_property(conn, client_path, GEOCLUE_CLIENT_IFACE, "Location").await
+        get_property::<OwnedObjectPath>(conn, client_path, GEOCLUE_CLIENT_IFACE, "Location").await
         && existing.as_str() != "/"
     {
         return read_coordinates(conn, existing.as_str()).await;
@@ -163,8 +163,8 @@ async fn read_coordinates(
     conn: &Connection,
     location_path: &str,
 ) -> Result<GeoLocation, LocationLookupError> {
-    let lat = get_f64_property(conn, location_path, GEOCLUE_LOCATION_IFACE, "Latitude").await?;
-    let lon = get_f64_property(conn, location_path, GEOCLUE_LOCATION_IFACE, "Longitude").await?;
+    let lat: f64 = get_property(conn, location_path, GEOCLUE_LOCATION_IFACE, "Latitude").await?;
+    let lon: f64 = get_property(conn, location_path, GEOCLUE_LOCATION_IFACE, "Longitude").await?;
     let rounded_lat = (lat * 100.0).round() / 100.0;
     let rounded_lon = (lon * 100.0).round() / 100.0;
     GeoLocation::new(rounded_lat, rounded_lon).map_err(|_| LocationLookupError::Failed)
@@ -189,12 +189,12 @@ async fn set_property(
     .map_err(|err| map_dbus_error(&err))
 }
 
-async fn get_object_path_property(
+async fn get_property<T: TryFrom<OwnedVariant>>(
     conn: &Connection,
     path: &str,
     interface: &str,
     property: &str,
-) -> Result<OwnedObjectPath, LocationLookupError> {
+) -> Result<T, LocationLookupError> {
     let reply = conn
         .call_method(
             Some(GEOCLUE_SERVICE),
@@ -209,30 +209,7 @@ async fn get_object_path_property(
         .body()
         .deserialize()
         .map_err(|_| LocationLookupError::Failed)?;
-    OwnedObjectPath::try_from(variant).map_err(|_| LocationLookupError::Failed)
-}
-
-async fn get_f64_property(
-    conn: &Connection,
-    path: &str,
-    interface: &str,
-    property: &str,
-) -> Result<f64, LocationLookupError> {
-    let reply = conn
-        .call_method(
-            Some(GEOCLUE_SERVICE),
-            path,
-            Some(DBUS_PROPERTIES_IFACE),
-            "Get",
-            &(interface, property),
-        )
-        .await
-        .map_err(|err| map_dbus_error(&err))?;
-    let variant: OwnedVariant = reply
-        .body()
-        .deserialize()
-        .map_err(|_| LocationLookupError::Failed)?;
-    f64::try_from(variant).map_err(|_| LocationLookupError::Failed)
+    T::try_from(variant).map_err(|_| LocationLookupError::Failed)
 }
 
 fn map_dbus_error(err: &zbus::Error) -> LocationLookupError {

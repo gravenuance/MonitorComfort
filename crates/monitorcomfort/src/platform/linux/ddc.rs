@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -400,6 +400,5 @@ fn resolve_connector_i2c_bus(connector_dir: &Path) -> Option<u32> {
 }
 
 fn bus_from_path(path: &Path) -> Option<u32> {
-    let pb: PathBuf = path.to_path_buf();
-    pb.file_name()?.to_str().and_then(parse_i2c_bus_name)
+    path.file_name()?.to_str().and_then(parse_i2c_bus_name)
 }

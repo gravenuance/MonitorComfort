@@ -8,6 +8,7 @@ use monitorcomfort_core::ambient::{
     CameraDevice, CameraResponse,
 };
 use monitorcomfort_core::clock::Clock;
+use monitorcomfort_core::settings::same_optional_id;
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info};
 
@@ -460,14 +461,6 @@ impl AmbientLightService {
 fn send_progress(tx: Option<&mpsc::UnboundedSender<String>>, message: &str) {
     if let Some(sender) = tx {
         let _ = sender.send(message.to_owned());
-    }
-}
-
-fn same_optional_id(left: Option<&str>, right: Option<&str>) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-        _ => false,
     }
 }
 
