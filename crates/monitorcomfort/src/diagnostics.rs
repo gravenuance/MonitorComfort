@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::Local;
-use monitorcomfort_core::storage::StorageLocations;
+use monitorcomfort_core::storage::{StorageLocations, create_private_dir_all};
 use tracing::Level;
 use tracing_subscriber::fmt::MakeWriter;
 
@@ -38,12 +38,9 @@ impl RotatingFileWriter {
         also_stderr: bool,
     ) -> io::Result<Self> {
         if let Some(parent) = base_path.parent() {
-            fs::create_dir_all(parent)?;
+            create_private_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&base_path)?;
+        let file = open_private_file(&base_path, true, false)?;
         let current_bytes = file.metadata().map_or(0, |m| m.len());
         Ok(Self {
             base_path,
@@ -73,10 +70,7 @@ impl RotatingFileWriter {
         }
 
         if guard.file.is_none() {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.base_path)?;
+            let file = open_private_file(&self.base_path, true, false)?;
             guard.current_bytes = file.metadata().map_or(0, |m| m.len());
             guard.file = Some(file);
         }
@@ -124,15 +118,29 @@ impl RotatingFileWriter {
             let _ = fs::remove_file(&self.base_path);
         }
 
-        let fresh = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.base_path)?;
+        let fresh = open_private_file(&self.base_path, false, true)?;
         guard.file = Some(fresh);
         guard.current_bytes = 0;
         Ok(())
     }
+}
+
+fn open_private_file(path: &Path, append: bool, truncate: bool) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.create(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.write(true).truncate(truncate);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(target_os = "linux")]
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
 }
 
 fn rotated_path(base: &Path, index: usize) -> PathBuf {
@@ -254,14 +262,18 @@ impl SingleInstanceGuard {
     /// Returns `Ok(Some(guard))` if this process acquired the lock, or `Ok(None)` if another instance holds it.
     pub fn try_acquire(lock_file_path: &Path) -> io::Result<Option<Self>> {
         if let Some(parent) = lock_file_path.parent() {
-            fs::create_dir_all(parent)?;
+            create_private_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_file_path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            #[cfg(target_os = "linux")]
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(lock_file_path)?;
 
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),

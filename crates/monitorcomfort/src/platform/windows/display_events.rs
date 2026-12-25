@@ -247,6 +247,17 @@ unsafe extern "system" fn window_proc(
 }
 
 fn try_handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    if msg == WM_CLOSE {
+        let active = CURRENT_WINDOW.with(|slot| slot.borrow().is_some());
+        if active {
+            // Drop any RefCell borrow before `DestroyWindow`, which synchronously dispatches `WM_DESTROY`.
+            // SAFETY: `hwnd` is owned by this thread.
+            let _ = unsafe { DestroyWindow(hwnd) };
+            return Some(LRESULT(0));
+        }
+        return None;
+    }
+
     CURRENT_WINDOW.with(|slot| {
         let mut guard = slot.borrow_mut();
         let state = guard.as_mut()?;
@@ -263,11 +274,6 @@ fn try_handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> O
             WM_POWERBROADCAST if wparam.0 == PBT_POWERSETTINGCHANGE as usize => {
                 handle_power_setting(state, lparam);
                 Some(LRESULT(1))
-            }
-            WM_CLOSE => {
-                // SAFETY: `hwnd` is owned by this thread.
-                let _ = unsafe { DestroyWindow(hwnd) };
-                Some(LRESULT(0))
             }
             WM_DESTROY => {
                 if !state.power_notification.is_invalid() {

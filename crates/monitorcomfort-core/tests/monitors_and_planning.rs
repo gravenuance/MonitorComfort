@@ -807,3 +807,43 @@ fn monitor_rules_capabilities_edid_fullscreen_settled_and_replan() {
     assert!(full.is_complete());
     assert!(brightness_only.is_complete());
 }
+
+#[test]
+fn device_interface_rejects_traversal_and_matches_linux_connector_aliases() {
+    assert_eq!(
+        MonitorIdentity::parse_device_interface(Some(
+            r"\\?\DISPLAY#ACR0B70#5&27c96da4&0&UID28928#{e6f07b5f}"
+        )),
+        Some(("ACR0B70".to_owned(), "5&27c96da4&0&UID28928".to_owned()))
+    );
+    assert_eq!(
+        MonitorIdentity::parse_device_interface(Some(r"\\?\DISPLAY#..\EVIL#1234#{g}")),
+        None
+    );
+    assert_eq!(
+        MonitorIdentity::parse_device_interface(Some(r"\\?\DISPLAY#A\B#1234#{g}")),
+        None
+    );
+    assert_eq!(
+        MonitorIdentity::parse_device_interface(Some("\\\\?\\DISPLAY#A/B#1234#{g}")),
+        None
+    );
+    assert_eq!(
+        MonitorIdentity::parse_device_interface(Some("\\\\?\\DISPLAY#ACR\n0#1234#{g}")),
+        None
+    );
+    let long = format!("\\\\?\\DISPLAY#{}#1234#{{g}}", "A".repeat(200));
+    assert_eq!(MonitorIdentity::parse_device_interface(Some(&long)), None);
+
+    assert!(MonitorIdentity::same_display_device("HDMI-A-1", "HDMI-1"));
+    assert!(MonitorIdentity::same_display_device("HDMI-1", "HDMI-A-1"));
+    assert!(MonitorIdentity::same_display_device(
+        "DisplayPort-0",
+        "DP-0"
+    ));
+    assert!(MonitorIdentity::same_display_device(
+        r"\\.\DISPLAY1",
+        r"\\.\display1"
+    ));
+    assert!(!MonitorIdentity::same_display_device("HDMI-A-1", "HDMI-2"));
+}

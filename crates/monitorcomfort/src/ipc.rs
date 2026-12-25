@@ -2,6 +2,7 @@ use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use monitorcomfort_core::ambient::{AmbientReading, CalibrationLevel, CameraDevice};
@@ -12,13 +13,17 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tracing::{debug, warn};
 
 use crate::controller::ComfortStatus;
 
 /// Maximum serialized JSON line length accepted over IPC (256 KiB).
 pub const MAX_IPC_MESSAGE_BYTES: usize = 256 * 1024;
+const MAX_IPC_CONNECTIONS: usize = 16;
+const MAX_IPC_IN_FLIGHT_PER_CONN: usize = 16;
+const IPC_OUTBOUND_QUEUE_CAP: usize = 64;
+const SERVER_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Local IPC address: a Windows named pipe or a Linux Unix domain socket path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +39,12 @@ impl IpcEndpoint {
                 .settings_directory
                 .to_string_lossy()
                 .to_ascii_lowercase();
-            let hash = fnv1a_64(key.as_bytes());
+            let mut hasher_input = key.into_bytes();
+            if let Some(sid) = win_ipc_security::current_user_sid_bytes() {
+                hasher_input.push(0);
+                hasher_input.extend_from_slice(&sid);
+            }
+            let hash = fnv1a_64(&hasher_input);
             Self {
                 address: format!(r"\\.\pipe\MonitorComfort.{hash:016x}"),
             }
@@ -42,18 +52,22 @@ impl IpcEndpoint {
 
         #[cfg(unix)]
         {
+            let hash = fnv1a_64(paths.settings_directory.to_string_lossy().as_bytes());
+            let sock_name = format!("ipc-{hash:016x}.sock");
             if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
                 let trimmed = runtime_dir.trim();
-                if !trimmed.is_empty() {
-                    let path = std::path::Path::new(trimmed)
-                        .join("monitorcomfort")
-                        .join("ipc.sock");
+                let runtime_path = std::path::Path::new(trimmed);
+                if !trimmed.is_empty()
+                    && runtime_path.is_absolute()
+                    && unix_ipc_security::is_private_user_dir(runtime_path)
+                {
+                    let path = runtime_path.join("monitorcomfort").join(&sock_name);
                     return Self {
                         address: path.to_string_lossy().into_owned(),
                     };
                 }
             }
-            let path = paths.settings_directory.join("ipc.sock");
+            let path = paths.settings_directory.join(sock_name);
             Self {
                 address: path.to_string_lossy().into_owned(),
             }
@@ -67,7 +81,6 @@ impl IpcEndpoint {
     }
 }
 
-#[cfg(windows)]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for &byte in bytes {
@@ -178,6 +191,14 @@ pub enum IpcServerMessage {
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Ephemeral session state held by a disconnecting IPC client that the daemon should clean up.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionCleanup {
+    pub had_preview: bool,
+    pub had_calibration: bool,
+    pub had_settings_write: bool,
+}
+
 /// Daemon-side dispatcher for IPC requests.
 pub trait IpcHandler: Send + Sync {
     fn handle(
@@ -185,10 +206,13 @@ pub trait IpcHandler: Send + Sync {
         request: IpcRequest,
         direct_events: mpsc::UnboundedSender<IpcEvent>,
     ) -> BoxFuture<'_, IpcResponse>;
+
+    /// Invoked when an IPC client connection closes (cleanly or unexpectedly).
+    fn on_client_disconnected(&self, _cleanup: SessionCleanup) {}
 }
 
 /// Reads a single newline-delimited UTF-8 line capped at `max_bytes`.
-/// Returns `Ok(None)` on clean EOF, or `Err(InvalidData)` if the frame exceeds `max_bytes`.
+/// Returns `Ok(None)` on clean EOF, or `Err(InvalidData)` immediately if the frame exceeds `max_bytes`.
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
@@ -199,22 +223,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     if bytes_read == 0 {
         return Ok(None);
     }
-    if buf.len() > max_bytes || !buf.ends_with(b"\n") {
-        if !buf.ends_with(b"\n") && buf.len() <= max_bytes {
-            // EOF without trailing newline is still valid JSON if non-empty.
-            return String::from_utf8(buf)
-                .map(Some)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
-        }
-        // Drain until newline or EOF so the stream stays framed if kept open, then report error.
-        let mut discard = Vec::new();
-        while !buf.ends_with(b"\n") {
-            discard.clear();
-            let n = reader.take(4096).read_until(b'\n', &mut discard).await?;
-            if n == 0 || discard.ends_with(b"\n") {
-                break;
-            }
-        }
+    if buf.len() > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("IPC message exceeded {max_bytes} bytes"),
@@ -236,6 +245,93 @@ async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(
     writer.flush().await
 }
 
+struct SessionTracker {
+    preview_active: AtomicBool,
+    calibrations_active: AtomicUsize,
+    wrote_settings: AtomicBool,
+}
+
+impl SessionTracker {
+    fn new() -> Self {
+        Self {
+            preview_active: AtomicBool::new(false),
+            calibrations_active: AtomicUsize::new(0),
+            wrote_settings: AtomicBool::new(false),
+        }
+    }
+
+    fn note_request(&self, request: &IpcRequest) -> bool {
+        match request {
+            IpcRequest::SetPreviewBrightness {
+                brightness: Some(_),
+            } => {
+                self.preview_active.store(true, Ordering::Release);
+                false
+            }
+            IpcRequest::SetPreviewBrightness { brightness: None } | IpcRequest::CloseSettings => {
+                self.preview_active.store(false, Ordering::Release);
+                false
+            }
+            IpcRequest::UpdateSettings { .. } => {
+                self.wrote_settings.store(true, Ordering::Release);
+                false
+            }
+            IpcRequest::CalibrateLight { .. } => {
+                self.calibrations_active.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn finish_calibration(&self) {
+        self.calibrations_active.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn snapshot_cleanup(&self) -> SessionCleanup {
+        SessionCleanup {
+            had_preview: self.preview_active.load(Ordering::Acquire),
+            had_calibration: self.calibrations_active.load(Ordering::Acquire) > 0,
+            had_settings_write: self.wrote_settings.load(Ordering::Acquire),
+        }
+    }
+}
+
+fn spawn_request_task(
+    handler: Arc<dyn IpcHandler>,
+    reply_tx: mpsc::Sender<IpcServerMessage>,
+    tracker: Arc<SessionTracker>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    envelope: IpcRequestEnvelope,
+) {
+    let is_calibration = tracker.note_request(&envelope.request);
+    tokio::spawn(async move {
+        let _permit = permit;
+        let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<IpcEvent>();
+        let event_forward = reply_tx.clone();
+        let direct_forwarder = tokio::spawn(async move {
+            while let Some(event) = direct_rx.recv().await {
+                match event_forward.try_send(IpcServerMessage::Event { event }) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                }
+            }
+        });
+
+        let response = handler.handle(envelope.request, direct_tx).await;
+        if is_calibration {
+            tracker.finish_calibration();
+        }
+        let _ = direct_forwarder.await;
+        let _ = reply_tx
+            .send(IpcServerMessage::Response {
+                id: envelope.id,
+                response,
+            })
+            .await;
+    });
+}
+
 async fn serve_connection<S>(
     stream: S,
     handler: Arc<dyn IpcHandler>,
@@ -246,7 +342,7 @@ async fn serve_connection<S>(
 {
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<IpcServerMessage>();
+    let (out_tx, mut out_rx) = mpsc::channel::<IpcServerMessage>(IPC_OUTBOUND_QUEUE_CAP);
 
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
@@ -260,16 +356,18 @@ async fn serve_connection<S>(
     let event_task = tokio::spawn(async move {
         loop {
             match broadcast_events.recv().await {
-                Ok(event) => {
-                    if forward_tx.send(IpcServerMessage::Event { event }).is_err() {
-                        break;
-                    }
-                }
+                Ok(event) => match forward_tx.try_send(IpcServerMessage::Event { event }) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                },
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
+
+    let in_flight_limit = Arc::new(Semaphore::new(MAX_IPC_IN_FLIGHT_PER_CONN));
+    let tracker = Arc::new(SessionTracker::new());
 
     loop {
         let line_result = tokio::select! {
@@ -287,7 +385,7 @@ async fn serve_connection<S>(
             Ok(None) => break,
             Err(err) => {
                 warn!(error = %err, "Rejected malformed or oversized IPC frame");
-                let _ = out_tx.send(IpcServerMessage::Response {
+                let _ = out_tx.try_send(IpcServerMessage::Response {
                     id: 0,
                     response: IpcResponse::Error {
                         message: err.to_string(),
@@ -305,41 +403,39 @@ async fn serve_connection<S>(
         let envelope: IpcRequestEnvelope = match serde_json::from_str(trimmed) {
             Ok(env) => env,
             Err(err) => {
-                debug!(error = %err, "Invalid JSON in IPC request");
-                let _ = out_tx.send(IpcServerMessage::Response {
-                    id: 0,
-                    response: IpcResponse::Error {
-                        message: format!("invalid IPC request: {err}"),
-                    },
-                });
-                continue;
+                debug!(error = %err, "Invalid JSON in IPC request; closing connection");
+                let _ = out_tx
+                    .send(IpcServerMessage::Response {
+                        id: 0,
+                        response: IpcResponse::Error {
+                            message: format!("invalid IPC request: {err}"),
+                        },
+                    })
+                    .await;
+                break;
             }
         };
 
-        let handler = Arc::clone(&handler);
-        let reply_tx = out_tx.clone();
-        let id = envelope.id;
-        let request = envelope.request;
-        tokio::spawn(async move {
-            let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<IpcEvent>();
-            let event_forward = reply_tx.clone();
-            let direct_forwarder = tokio::spawn(async move {
-                while let Some(event) = direct_rx.recv().await {
-                    if event_forward
-                        .send(IpcServerMessage::Event { event })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
+        let Ok(permit) = Arc::clone(&in_flight_limit).try_acquire_owned() else {
+            let _ = out_tx.try_send(IpcServerMessage::Response {
+                id: envelope.id,
+                response: IpcResponse::Error {
+                    message: "too many concurrent IPC requests".to_owned(),
+                },
             });
+            continue;
+        };
 
-            let response = handler.handle(request, direct_tx).await;
-            let _ = direct_forwarder.await;
-            let _ = reply_tx.send(IpcServerMessage::Response { id, response });
-        });
+        spawn_request_task(
+            Arc::clone(&handler),
+            out_tx.clone(),
+            Arc::clone(&tracker),
+            permit,
+            envelope,
+        );
     }
 
+    handler.on_client_disconnected(tracker.snapshot_cleanup());
     drop(out_tx);
     event_task.abort();
     let _ = writer_task.await;
@@ -353,12 +449,8 @@ pub async fn run_server(
     events: broadcast::Sender<IpcEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    use tokio::net::windows::named_pipe::ServerOptions;
-
-    let mut server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .reject_remote_clients(true)
-        .create(&endpoint.address)?;
+    let mut server = win_ipc_security::create_owner_only_pipe(&endpoint.address, true)?;
+    let conn_limit = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
 
     loop {
         let connected = tokio::select! {
@@ -370,17 +462,35 @@ pub async fn run_server(
                 continue;
             }
         };
-        connected?;
+        if let Err(err) = connected {
+            warn!(error = %err, "IPC named pipe connect error; retrying");
+            tokio::time::sleep(SERVER_ERROR_BACKOFF).await;
+            continue;
+        }
 
         let client_pipe = server;
-        server = ServerOptions::new()
-            .reject_remote_clients(true)
-            .create(&endpoint.address)?;
+        match win_ipc_security::create_owner_only_pipe(&endpoint.address, false) {
+            Ok(next) => server = next,
+            Err(err) => {
+                warn!(error = %err, "Failed creating next IPC pipe instance; retrying");
+                drop(client_pipe);
+                tokio::time::sleep(SERVER_ERROR_BACKOFF).await;
+                server = win_ipc_security::create_owner_only_pipe(&endpoint.address, false)?;
+                continue;
+            }
+        }
+
+        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            warn!("IPC connection limit reached; rejecting connection");
+            drop(client_pipe);
+            continue;
+        };
 
         let conn_handler = Arc::clone(&handler);
         let conn_events = events.subscribe();
         let conn_shutdown = shutdown.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             serve_connection(client_pipe, conn_handler, conn_events, conn_shutdown).await;
         });
     }
@@ -394,21 +504,29 @@ pub async fn run_server(
     events: broadcast::Sender<IpcEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::path::Path;
     use tokio::net::UnixListener;
 
     let path = Path::new(&endpoint.address);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        unix_ipc_security::create_verified_private_dir(parent)?;
     }
-    if path.exists() {
-        let _ = std::fs::remove_file(path);
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_socket() {
+            std::fs::remove_file(path)?;
+        } else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("refusing to overwrite non-socket path {}", path.display()),
+            ));
+        }
     }
 
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let expected_uid = unix_ipc_security::current_euid();
+    let conn_limit = Arc::new(Semaphore::new(MAX_IPC_CONNECTIONS));
 
     loop {
         let accepted = tokio::select! {
@@ -422,48 +540,118 @@ pub async fn run_server(
             }
         };
 
-        let (stream, _) = accepted?;
+        let (stream, _) = match accepted {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(error = %err, "IPC Unix socket accept error; retrying");
+                tokio::time::sleep(SERVER_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
+
+        match stream.peer_cred() {
+            Ok(cred) if cred.uid() == expected_uid => {}
+            Ok(cred) => {
+                warn!(
+                    peer_uid = cred.uid(),
+                    expected_uid, "Rejected IPC client from different user"
+                );
+                continue;
+            }
+            Err(err) => {
+                warn!(error = %err, "Could not verify IPC peer credentials; rejecting");
+                continue;
+            }
+        }
+
+        let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+            warn!("IPC connection limit reached; rejecting connection");
+            continue;
+        };
+
         let conn_handler = Arc::clone(&handler);
         let conn_events = events.subscribe();
         let conn_shutdown = shutdown.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             serve_connection(stream, conn_handler, conn_events, conn_shutdown).await;
         });
     }
 }
 
-/// Connected client to the `MonitorComfort` local IPC server.
-pub struct IpcClient {
+/// Cloneable request handle for multiplexing concurrent RPCs over one [`IpcClient`] connection.
+#[derive(Clone)]
+pub struct IpcRequester {
     request_tx: mpsc::UnboundedSender<(
         IpcRequestEnvelope,
         tokio::sync::oneshot::Sender<IpcResponse>,
     )>,
+    next_id: Arc<AtomicU64>,
+}
+
+impl IpcRequester {
+    pub async fn request(&self, request: IpcRequest) -> io::Result<IpcResponse> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed).max(1);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.request_tx
+            .send((IpcRequestEnvelope { id, request }, tx))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "IPC client disconnected"))?;
+        rx.await.map_err(|_| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "IPC response channel dropped")
+        })
+    }
+}
+
+/// Connected client to the `MonitorComfort` local IPC server.
+pub struct IpcClient {
+    requester: IpcRequester,
     events_rx: mpsc::UnboundedReceiver<IpcEvent>,
-    next_id: u64,
 }
 
 impl IpcClient {
     #[cfg(windows)]
     pub async fn connect(endpoint: &IpcEndpoint) -> io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
         use tokio::net::windows::named_pipe::ClientOptions;
 
         const ERROR_PIPE_BUSY: i32 = 231;
+        const MAX_PIPE_BUSY_RETRIES: usize = 200;
 
+        let mut retries = 0;
         let client = loop {
             match ClientOptions::new().open(&endpoint.address) {
                 Ok(client) => break client,
-                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                Err(err)
+                    if err.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                        && retries < MAX_PIPE_BUSY_RETRIES =>
+                {
+                    retries += 1;
                     tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "IPC pipe remained busy",
+                    ));
                 }
                 Err(err) => return Err(err),
             }
         };
+        win_ipc_security::verify_pipe_server_owner(client.as_raw_handle())?;
         Ok(Self::from_stream(client))
     }
 
     #[cfg(unix)]
     pub async fn connect(endpoint: &IpcEndpoint) -> io::Result<Self> {
         let stream = tokio::net::UnixStream::connect(&endpoint.address).await?;
+        let expected_uid = unix_ipc_security::current_euid();
+        let cred = stream.peer_cred()?;
+        if cred.uid() != expected_uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "IPC server belongs to a different user",
+            ));
+        }
         Ok(Self::from_stream(stream))
     }
 
@@ -483,6 +671,54 @@ impl IpcClient {
                 std::collections::HashMap<u64, tokio::sync::oneshot::Sender<IpcResponse>>,
             >,
         > = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+
+        let pending_read = Arc::clone(&pending);
+        let read_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(read_half);
+            loop {
+                match read_bounded_line(&mut reader, MAX_IPC_MESSAGE_BYTES).await {
+                    Ok(Some(line)) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<IpcServerMessage>(trimmed) {
+                            Ok(IpcServerMessage::Response { id, response }) => {
+                                if let Some(tx) = pending_read
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&id)
+                                {
+                                    let _ = tx.send(response);
+                                }
+                            }
+                            Ok(IpcServerMessage::Event { event }) => {
+                                let _ = events_tx.send(event);
+                            }
+                            Err(err) => {
+                                debug!(error = %err, "Ignored invalid server IPC message");
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(err) => {
+                        warn!(error = %err, "IPC client read error; closing connection");
+                        break;
+                    }
+                }
+            }
+            // Fail any in-flight requests cleanly on disconnect.
+            let drained: Vec<_> = pending_read
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain()
+                .collect();
+            for (_, tx) in drained {
+                let _ = tx.send(IpcResponse::Error {
+                    message: "IPC connection closed".to_owned(),
+                });
+            }
+        });
 
         let pending_write = Arc::clone(&pending);
         tokio::spawn(async move {
@@ -504,68 +740,270 @@ impl IpcClient {
                     break;
                 }
             }
-        });
-
-        let pending_read = Arc::clone(&pending);
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(read_half);
-            while let Ok(Some(line)) = read_bounded_line(&mut reader, MAX_IPC_MESSAGE_BYTES).await {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<IpcServerMessage>(trimmed) {
-                    Ok(IpcServerMessage::Response { id, response }) => {
-                        if let Some(tx) = pending_read
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&id)
-                        {
-                            let _ = tx.send(response);
-                        }
-                    }
-                    Ok(IpcServerMessage::Event { event }) => {
-                        let _ = events_tx.send(event);
-                    }
-                    Err(err) => {
-                        debug!(error = %err, "Ignored invalid server IPC message");
-                    }
-                }
-            }
-            // Fail any in-flight requests cleanly on disconnect.
-            let drained: Vec<_> = pending_read
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .drain()
-                .collect();
-            for (_, tx) in drained {
-                let _ = tx.send(IpcResponse::Error {
-                    message: "IPC connection closed".to_owned(),
-                });
-            }
+            let _ = write_half.shutdown().await;
+            read_task.abort();
         });
 
         Self {
-            request_tx,
+            requester: IpcRequester {
+                request_tx,
+                next_id: Arc::new(AtomicU64::new(1)),
+            },
             events_rx,
-            next_id: 1,
         }
     }
 
-    pub async fn request(&mut self, request: IpcRequest) -> io::Result<IpcResponse> {
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.request_tx
-            .send((IpcRequestEnvelope { id, request }, tx))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "IPC client disconnected"))?;
-        rx.await.map_err(|_| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "IPC response channel dropped")
-        })
+    pub fn split(self) -> (IpcRequester, mpsc::UnboundedReceiver<IpcEvent>) {
+        (self.requester, self.events_rx)
+    }
+
+    pub async fn request(&self, request: IpcRequest) -> io::Result<IpcResponse> {
+        self.requester.request(request).await
     }
 
     pub async fn next_event(&mut self) -> Option<IpcEvent> {
         self.events_rx.recv().await
+    }
+}
+
+#[cfg(windows)]
+mod win_ipc_security {
+    use std::ffi::c_void;
+    use std::io;
+    use std::mem::size_of;
+
+    use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid, EqualSid, GetLengthSid,
+        GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, PSID,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, TOKEN_QUERY,
+        TOKEN_USER, TokenUser, WinLocalSystemSid,
+    };
+    use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    const GENERIC_ALL_MASK: u32 = 0x1000_0000;
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    pub fn current_user_sid_bytes() -> Option<Vec<u8>> {
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the current process.
+        process_user_sid_bytes(unsafe { GetCurrentProcess() }).ok()
+    }
+
+    fn process_user_sid_bytes(process: HANDLE) -> io::Result<Vec<u8>> {
+        let mut token = HANDLE::default();
+        // SAFETY: `process` is a valid process handle with query access.
+        unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) }
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+
+        let result = (|| {
+            let mut needed = 0_u32;
+            // SAFETY: Probing required buffer size for `TokenUser`.
+            let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &raw mut needed) };
+            if needed == 0 || needed > 65_536 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "could not determine token user size",
+                ));
+            }
+            let word_count = (needed as usize).div_ceil(size_of::<u64>());
+            let mut buf = vec![0_u64; word_count];
+            // SAFETY: `buf` is 8-byte aligned and holds at least `needed` bytes.
+            unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    Some(buf.as_mut_ptr().cast()),
+                    needed,
+                    &raw mut needed,
+                )
+            }
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+
+            // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` at `buf`.
+            let token_user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+            let sid = token_user.User.Sid;
+            if sid.0.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "token user SID was null",
+                ));
+            }
+            // SAFETY: `sid` is a valid SID owned by `buf`.
+            let sid_len = unsafe { GetLengthSid(sid) } as usize;
+            if sid_len == 0 || sid_len > 256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "invalid SID length",
+                ));
+            }
+            // SAFETY: `sid.0` points to `sid_len` readable bytes inside `buf`.
+            let bytes = unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), sid_len) };
+            Ok(bytes.to_vec())
+        })();
+
+        // SAFETY: `token` was opened by `OpenProcessToken`.
+        let _ = unsafe { CloseHandle(token) };
+        result
+    }
+
+    pub fn create_owner_only_pipe(address: &str, first: bool) -> io::Result<NamedPipeServer> {
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the current process.
+        let mut user_sid_bytes = process_user_sid_bytes(unsafe { GetCurrentProcess() })?;
+        let mut system_sid_bytes = vec![0_u8; 68];
+        let mut system_sid_len = u32::try_from(system_sid_bytes.len()).unwrap_or(68);
+        // SAFETY: Creating the well-known `SYSTEM` SID inside `system_sid_bytes`.
+        unsafe {
+            CreateWellKnownSid(
+                WinLocalSystemSid,
+                None,
+                Some(PSID(system_sid_bytes.as_mut_ptr().cast())),
+                &raw mut system_sid_len,
+            )
+        }
+        .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+
+        let acl_size = size_of::<ACL>() + 64 + user_sid_bytes.len() + (system_sid_len as usize);
+        let mut acl_words = vec![0_u32; acl_size.div_ceil(size_of::<u32>())];
+        let acl_bytes = u32::try_from(acl_words.len() * size_of::<u32>()).unwrap_or(u32::MAX);
+        let acl_ptr = acl_words.as_mut_ptr().cast::<ACL>();
+
+        // SAFETY: `acl_words` is 4-byte aligned and sized for both ACEs.
+        unsafe {
+            InitializeAcl(acl_ptr, acl_bytes, ACL_REVISION)
+                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+            AddAccessAllowedAce(
+                acl_ptr,
+                ACL_REVISION,
+                GENERIC_ALL_MASK,
+                PSID(user_sid_bytes.as_mut_ptr().cast()),
+            )
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+            AddAccessAllowedAce(
+                acl_ptr,
+                ACL_REVISION,
+                GENERIC_ALL_MASK,
+                PSID(system_sid_bytes.as_mut_ptr().cast()),
+            )
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+        }
+
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        // SAFETY: Initializing an absolute security descriptor referencing `acl_ptr` (which outlives `create_with_security_attributes_raw`).
+        unsafe {
+            InitializeSecurityDescriptor(
+                windows::Win32::Security::PSECURITY_DESCRIPTOR((&raw mut sd).cast()),
+                SECURITY_DESCRIPTOR_REVISION,
+            )
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+            SetSecurityDescriptorDacl(
+                windows::Win32::Security::PSECURITY_DESCRIPTOR((&raw mut sd).cast()),
+                true,
+                Some(acl_ptr),
+                false,
+            )
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+        }
+
+        let mut sa = SECURITY_ATTRIBUTES {
+            nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(24),
+            lpSecurityDescriptor: (&raw mut sd).cast(),
+            bInheritHandle: false.into(),
+        };
+
+        let mut opts = ServerOptions::new();
+        opts.reject_remote_clients(true);
+        if first {
+            opts.first_pipe_instance(true);
+        }
+        // SAFETY: `sa`, `sd`, and `acl_words` remain alive and valid for the duration of `CreateNamedPipeW`.
+        unsafe { opts.create_with_security_attributes_raw(address, (&raw mut sa).cast()) }
+    }
+
+    pub fn verify_pipe_server_owner(raw_handle: *mut c_void) -> io::Result<()> {
+        let mut server_pid = 0_u32;
+        // SAFETY: `raw_handle` is an open named-pipe client handle.
+        unsafe { GetNamedPipeServerProcessId(HANDLE(raw_handle), &raw mut server_pid) }
+            .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+
+        // SAFETY: Opening the pipe server process with minimal query rights to inspect its owner SID.
+        let proc_handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, server_pid) }.map_err(
+                |err| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("could not verify IPC server owner: {err}"),
+                    )
+                },
+            )?;
+        let owner_sid_res = process_user_sid_bytes(proc_handle);
+        // SAFETY: `proc_handle` was opened by `OpenProcess`.
+        let _ = unsafe { CloseHandle(proc_handle) };
+        let mut owner_sid = owner_sid_res?;
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the current process.
+        let mut my_sid = process_user_sid_bytes(unsafe { GetCurrentProcess() })?;
+
+        // SAFETY: Both SID buffers are valid SIDs obtained from `GetTokenInformation`.
+        let same = unsafe {
+            EqualSid(
+                PSID(owner_sid.as_mut_ptr().cast()),
+                PSID(my_sid.as_mut_ptr().cast()),
+            )
+        }
+        .is_ok();
+        if !same {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "IPC pipe server belongs to a different user",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+mod unix_ipc_security {
+    use std::io;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::path::Path;
+
+    pub fn current_euid() -> u32 {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: `geteuid` is thread-safe and has no preconditions.
+            unsafe { libc::geteuid() }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::metadata("/proc/self").map_or(u32::MAX, |m| m.uid())
+        }
+    }
+
+    pub fn is_private_user_dir(path: &Path) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        meta.file_type().is_dir() && meta.uid() == current_euid() && (meta.mode() & 0o077) == 0
+    }
+
+    pub fn create_verified_private_dir(path: &Path) -> io::Result<()> {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        if !is_private_user_dir(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "IPC directory {} is not a private 0700 directory owned by current user",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -717,13 +1155,140 @@ mod tests {
         drop(raw_writer);
 
         // A healthy client can still talk to the server afterwards.
-        let mut healthy = IpcClient::connect(&endpoint)
+        let healthy = IpcClient::connect(&endpoint)
             .await
             .expect("healthy connect");
         assert_eq!(
             healthy.request(IpcRequest::Ping).await.expect("ping"),
             IpcResponse::Pong
         );
+
+        let _ = shutdown_tx.send(true);
+        server_task.await.expect("server joined");
+    }
+
+    struct SlowCalHandler {
+        cancelled: Arc<AtomicBool>,
+        cleanup_tx: tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<SessionCleanup>>>,
+    }
+
+    impl IpcHandler for SlowCalHandler {
+        fn handle(
+            &self,
+            request: IpcRequest,
+            direct_events: mpsc::UnboundedSender<IpcEvent>,
+        ) -> BoxFuture<'_, IpcResponse> {
+            Box::pin(async move {
+                match request {
+                    IpcRequest::CalibrateLight { .. } => {
+                        let _ = direct_events.send(IpcEvent::CalibrationProgress {
+                            message: "Step 1".to_owned(),
+                        });
+                        for _ in 0..100 {
+                            if self.cancelled.load(Ordering::Acquire) {
+                                return IpcResponse::CalibrationFinished {
+                                    error: Some("Calibration cancelled.".to_owned()),
+                                };
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        IpcResponse::CalibrationFinished { error: None }
+                    }
+                    IpcRequest::CancelCalibration => {
+                        self.cancelled.store(true, Ordering::Release);
+                        IpcResponse::Ack
+                    }
+                    _ => IpcResponse::Ack,
+                }
+            })
+        }
+
+        fn on_client_disconnected(&self, cleanup: SessionCleanup) {
+            if let Ok(mut guard) = self.cleanup_tx.try_lock()
+                && let Some(tx) = guard.take()
+            {
+                let _ = tx.send(cleanup);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ipc_multiplexes_cancel_during_long_calibration_and_reports_disconnect_cleanup() {
+        let (endpoint, _guard) = unique_test_endpoint();
+        let (events_tx, _) = broadcast::channel(8);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (cleanup_tx, cleanup_rx) = tokio::sync::oneshot::channel();
+        let handler = Arc::new(SlowCalHandler {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cleanup_tx: tokio::sync::Mutex::new(Some(cleanup_tx)),
+        });
+
+        let srv_endpoint = endpoint.clone();
+        let server_task = tokio::spawn(async move {
+            run_server(srv_endpoint, handler, events_tx, shutdown_rx)
+                .await
+                .expect("server ran cleanly");
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let client = IpcClient::connect(&endpoint).await.expect("connect");
+        let (requester, mut events_rx) = client.split();
+
+        assert_eq!(
+            requester
+                .request(IpcRequest::SetPreviewBrightness {
+                    brightness: Some(42)
+                })
+                .await
+                .expect("preview"),
+            IpcResponse::Ack
+        );
+
+        let cal_req = requester.clone();
+        let cal_task = tokio::spawn(async move {
+            cal_req
+                .request(IpcRequest::CalibrateLight {
+                    level: CalibrationLevel::Bright,
+                    brightness: 42,
+                })
+                .await
+        });
+
+        let progress = tokio::time::timeout(Duration::from_secs(2), events_rx.recv())
+            .await
+            .expect("progress timeout")
+            .expect("progress event");
+        assert_eq!(
+            progress,
+            IpcEvent::CalibrationProgress {
+                message: "Step 1".to_owned()
+            }
+        );
+
+        // Cancel must succeed concurrently while CalibrateLight is still running.
+        assert_eq!(
+            requester
+                .request(IpcRequest::CancelCalibration)
+                .await
+                .expect("cancel"),
+            IpcResponse::Ack
+        );
+        let cal_resp = cal_task.await.expect("join").expect("cal resp");
+        assert_eq!(
+            cal_resp,
+            IpcResponse::CalibrationFinished {
+                error: Some("Calibration cancelled.".to_owned())
+            }
+        );
+
+        // Dropping the client without CloseSettings must report had_preview=true.
+        drop(requester);
+        drop(events_rx);
+        let cleanup = tokio::time::timeout(Duration::from_secs(2), cleanup_rx)
+            .await
+            .expect("cleanup timeout")
+            .expect("cleanup value");
+        assert!(cleanup.had_preview);
 
         let _ = shutdown_tx.send(true);
         server_task.await.expect("server joined");

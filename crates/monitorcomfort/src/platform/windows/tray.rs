@@ -540,9 +540,11 @@ fn create_hicon_from_rgba(image: &icon::RgbaImage) -> HICON {
         std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits_ptr.cast::<u8>(), bgra.len());
     }
 
-    // Monochrome mask bitmap (all zeroes -> alpha channel from `color_bmp` controls transparency).
-    // SAFETY: Creating a 1-bpp mask bitmap of matching dimensions.
-    let mask_bmp = unsafe { CreateBitmap(width, height, 1, 1, None) };
+    // Monochrome mask bitmap: zeroed WORD-aligned rows so alpha from `color_bmp` controls transparency.
+    let mask_stride = ((width as usize).div_ceil(16)) * 2;
+    let mask_bits = vec![0_u8; mask_stride * (height as usize)];
+    // SAFETY: `mask_bits` holds `mask_stride * height` zeroed bytes matching a 1-bpp bitmap of `(width, height)`.
+    let mask_bmp = unsafe { CreateBitmap(width, height, 1, 1, Some(mask_bits.as_ptr().cast())) };
     let icon_info = ICONINFO {
         fIcon: BOOL(1),
         xHotspot: 0,
@@ -558,4 +560,20 @@ fn create_hicon_from_rgba(image: &icon::RgbaImage) -> HICON {
     // SAFETY: Freeing the temporary monochrome mask bitmap.
     let _ = unsafe { DeleteObject(HGDIOBJ(mask_bmp.0)) };
     hicon
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_valid_tray_hicon_from_rgba() {
+        let rgba = icon::render_app_icon(32, false);
+        let icon = create_hicon_from_rgba(&rgba);
+        assert!(!icon.is_invalid(), "expected valid tray HICON");
+        // SAFETY: `icon` was returned by `CreateIconIndirect` above.
+        unsafe {
+            let _ = DestroyIcon(icon);
+        }
+    }
 }

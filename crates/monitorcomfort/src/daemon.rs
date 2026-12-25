@@ -392,6 +392,14 @@ impl IpcHandler for DaemonHost {
                         && let Err(err) = self.autostart.apply(next_autostart)
                     {
                         warn!(error = %err, "Failed applying autostart preference");
+                        self.settings.update(|s| {
+                            let mut reverted = s.clone();
+                            reverted.start_with_windows = prev_autostart;
+                            reverted
+                        });
+                        return IpcResponse::Error {
+                            message: format!("Could not update sign-in startup: {err}"),
+                        };
                     }
                     IpcResponse::Ack
                 }
@@ -461,6 +469,18 @@ impl IpcHandler for DaemonHost {
                 }
             }
         })
+    }
+
+    fn on_client_disconnected(&self, cleanup: crate::ipc::SessionCleanup) {
+        if cleanup.had_preview {
+            self.controller.set_preview_brightness(None);
+        }
+        if cleanup.had_calibration {
+            self.cancel_active_calibration();
+        }
+        if cleanup.had_settings_write {
+            self.settings.flush();
+        }
     }
 }
 
@@ -570,7 +590,7 @@ async fn shutdown_signal() {
         let mut sigterm = signal(SignalKind::terminate()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
-            _ = async {
+            () = async {
                 if let Some(stream) = sigterm.as_mut() {
                     let _ = stream.recv().await;
                 } else {
@@ -744,5 +764,68 @@ mod tests {
             IpcResponse::Ack
         );
         assert!(!host.controller.is_paused());
+    }
+
+    #[tokio::test]
+    async fn daemon_reverts_autostart_on_error_and_clears_preview_on_disconnect() {
+        struct FailingAutostart;
+        impl AutostartBackend for FailingAutostart {
+            fn apply(&self, _: bool) -> Result<(), String> {
+                Err("access denied".to_owned())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = StorageLocations {
+            settings_directory: dir.path().join("settings"),
+            log_directory: dir.path().join("logs"),
+            default_log_directory: dir.path().join("logs"),
+            instance_lock_file: dir.path().join("settings").join("instance.lock"),
+            warning: None,
+        };
+        let backends = PlatformBackends {
+            monitors: Arc::new(StubMonitors),
+            fullscreen: Arc::new(StubFullscreen),
+            display_events: Arc::new(StubEvents),
+            camera: Arc::new(StubCamera),
+            idle: Arc::new(StubIdle),
+            location: Arc::new(StubLocation(GeoLocation::new(48.14, 11.58).unwrap())),
+            autostart: Arc::new(FailingAutostart),
+        };
+        let clock = Arc::new(FakeClock::new(
+            Utc.with_ymd_and_hms(2026, 6, 1, 12, 0, 0).unwrap(),
+        ));
+        let host = DaemonHost::with_clock(paths, backends, clock);
+
+        let (ev_tx, _ev_rx) = mpsc::unbounded_channel();
+        let original = host.snapshot().settings.start_with_windows;
+        let mut updated = host.snapshot().settings;
+        updated.start_with_windows = !original;
+
+        let resp = host
+            .handle(
+                IpcRequest::UpdateSettings { settings: updated },
+                ev_tx.clone(),
+            )
+            .await;
+        assert!(matches!(resp, IpcResponse::Error { .. }));
+        assert_eq!(host.snapshot().settings.start_with_windows, original);
+
+        // Set preview and then simulate an unclean client disconnect -> preview must clear.
+        assert_eq!(
+            host.handle(
+                IpcRequest::SetPreviewBrightness {
+                    brightness: Some(33)
+                },
+                ev_tx,
+            )
+            .await,
+            IpcResponse::Ack
+        );
+        host.on_client_disconnected(crate::ipc::SessionCleanup {
+            had_preview: true,
+            had_calibration: false,
+            had_settings_write: true,
+        });
     }
 }

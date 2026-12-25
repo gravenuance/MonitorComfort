@@ -23,7 +23,9 @@ use tracing::{error, info, warn};
 use crate::cli::{EXIT_FAILURE, EXIT_SUCCESS};
 use crate::controller::{ComfortStatus, ControllerState, DetectedMonitor, describe_status};
 use crate::icon;
-use crate::ipc::{DaemonSnapshot, IpcClient, IpcEndpoint, IpcEvent, IpcRequest, IpcResponse};
+use crate::ipc::{
+    DaemonSnapshot, IpcClient, IpcEndpoint, IpcEvent, IpcRequest, IpcRequester, IpcResponse,
+};
 
 slint::include_modules!();
 
@@ -32,7 +34,10 @@ const IPC_RETRY_DELAY: Duration = Duration::from_millis(100);
 const WARMTH_MAX_STEPS: i32 = (ColourTemperature::NEUTRAL - ColourTemperature::MINIMUM) / 100;
 
 enum UiCommand {
-    UpdateSettings(ComfortSettings),
+    UpdateSettings {
+        settings: Box<ComfortSettings>,
+        mutates_camera: bool,
+    },
     SavePage(SettingsPage),
     SetPaused(bool),
     DetectLocation,
@@ -57,6 +62,7 @@ struct SharedUiState {
     previewing: bool,
     camera_busy: bool,
     calibrating: bool,
+    camera_mutation_pending: usize,
 }
 
 impl Default for SharedUiState {
@@ -70,6 +76,7 @@ impl Default for SharedUiState {
             previewing: false,
             camera_busy: false,
             calibrating: false,
+            camera_mutation_pending: 0,
         }
     }
 }
@@ -191,14 +198,16 @@ fn run_ipc_worker(
     };
 
     runtime.block_on(async move {
-        let Some(mut client) = connect_with_retry(&endpoint).await else {
+        let Some(client) = connect_with_retry(&endpoint).await else {
             let _ = init_tx.send(Err(
                 "MonitorComfort is not running. Start MonitorComfort first.".to_owned(),
             ));
             return;
         };
 
-        let initial = match client.request(IpcRequest::GetState).await {
+        let (requester, mut events_rx) = client.split();
+
+        let initial = match requester.request(IpcRequest::GetState).await {
             Ok(IpcResponse::State { snapshot }) => *snapshot,
             Ok(other) => {
                 let _ = init_tx.send(Err(format!(
@@ -225,12 +234,27 @@ fn run_ipc_worker(
                         break;
                     };
                     if matches!(cmd, UiCommand::CloseAndExit) {
-                        let _ = client.request(IpcRequest::CloseSettings).await;
+                        let is_calibrating = shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .calibrating;
+                        if is_calibrating {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                requester.request(IpcRequest::CancelCalibration),
+                            )
+                            .await;
+                        }
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            requester.request(IpcRequest::CloseSettings),
+                        )
+                        .await;
                         break;
                     }
-                    handle_ui_command(&mut client, cmd, &window_weak, &shared).await;
+                    dispatch_ui_command(&requester, cmd, &window_weak, &shared).await;
                 }
-                event = client.next_event() => {
+                event = events_rx.recv() => {
                     let Some(event) = event else {
                         info!("Daemon IPC connection closed; closing settings window");
                         let weak = window_weak.clone();
@@ -261,20 +285,22 @@ async fn connect_with_retry(endpoint: &IpcEndpoint) -> Option<IpcClient> {
     None
 }
 
-async fn handle_ui_command(
-    client: &mut IpcClient,
+async fn dispatch_ui_command(
+    requester: &IpcRequester,
     cmd: UiCommand,
     window_weak: &slint::Weak<SettingsWindow>,
     shared: &Arc<Mutex<SharedUiState>>,
 ) {
     match cmd {
-        UiCommand::UpdateSettings(settings) => {
-            let _ = client
-                .request(IpcRequest::UpdateSettings { settings })
+        UiCommand::UpdateSettings {
+            settings,
+            mutates_camera,
+        } => {
+            handle_update_settings_cmd(requester, *settings, mutates_camera, window_weak, shared)
                 .await;
         }
         UiCommand::SavePage(page) => {
-            let _ = client
+            let _ = requester
                 .request(IpcRequest::SaveUiState {
                     state: UiState {
                         schema_version: UiState::CURRENT_SCHEMA_VERSION,
@@ -284,28 +310,52 @@ async fn handle_ui_command(
                 .await;
         }
         UiCommand::SetPaused(paused) => {
-            let _ = client.request(IpcRequest::SetPaused { paused }).await;
+            let _ = requester.request(IpcRequest::SetPaused { paused }).await;
         }
         UiCommand::DetectLocation => {
-            handle_detect_location_cmd(client, window_weak, shared).await;
+            let req = requester.clone();
+            let weak = window_weak.clone();
+            let shared_ref = Arc::clone(shared);
+            tokio::spawn(async move {
+                handle_detect_location_cmd(&req, &weak, &shared_ref).await;
+            });
         }
         UiCommand::ListCameras => {
-            handle_list_cameras_cmd(client, window_weak, shared).await;
+            let req = requester.clone();
+            let weak = window_weak.clone();
+            let shared_ref = Arc::clone(shared);
+            tokio::spawn(async move {
+                handle_list_cameras_cmd(&req, &weak, &shared_ref).await;
+            });
         }
         UiCommand::ChooseCamera(camera) => {
-            let _ = client.request(IpcRequest::ChooseCamera { camera }).await;
+            let _ = requester.request(IpcRequest::ChooseCamera { camera }).await;
+            let mut guard = shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.camera_mutation_pending = guard.camera_mutation_pending.saturating_sub(1);
         }
         UiCommand::MeasureLight => {
-            handle_measure_light_cmd(client, window_weak, shared).await;
+            let req = requester.clone();
+            let weak = window_weak.clone();
+            let shared_ref = Arc::clone(shared);
+            tokio::spawn(async move {
+                handle_measure_light_cmd(&req, &weak, &shared_ref).await;
+            });
         }
         UiCommand::CalibrateLight { level, brightness } => {
-            handle_calibrate_light_cmd(client, level, brightness, window_weak, shared).await;
+            let req = requester.clone();
+            let weak = window_weak.clone();
+            let shared_ref = Arc::clone(shared);
+            tokio::spawn(async move {
+                handle_calibrate_light_cmd(&req, level, brightness, &weak, &shared_ref).await;
+            });
         }
         UiCommand::CancelCalibration => {
-            let _ = client.request(IpcRequest::CancelCalibration).await;
+            let _ = requester.request(IpcRequest::CancelCalibration).await;
         }
         UiCommand::SetPreviewBrightness(brightness) => {
-            let _ = client
+            let _ = requester
                 .request(IpcRequest::SetPreviewBrightness { brightness })
                 .await;
         }
@@ -313,12 +363,72 @@ async fn handle_ui_command(
     }
 }
 
-async fn handle_detect_location_cmd(
-    client: &mut IpcClient,
+async fn handle_update_settings_cmd(
+    requester: &IpcRequester,
+    settings: ComfortSettings,
+    mutates_camera: bool,
     window_weak: &slint::Weak<SettingsWindow>,
     shared: &Arc<Mutex<SharedUiState>>,
 ) {
-    let response = client.request(IpcRequest::DetectLocation).await;
+    let response = requester
+        .request(IpcRequest::UpdateSettings { settings })
+        .await;
+    let weak = window_weak.clone();
+    let shared_ref = Arc::clone(shared);
+    match response {
+        Ok(IpcResponse::Ack) => {
+            let _ = slint::invoke_from_event_loop(move || {
+                if mutates_camera {
+                    let mut guard = shared_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.camera_mutation_pending = guard.camera_mutation_pending.saturating_sub(1);
+                }
+                if let Some(win) = weak.upgrade() {
+                    win.set_general_notice(SharedString::new());
+                }
+            });
+        }
+        Ok(IpcResponse::Error { message }) => {
+            let latest = requester.request(IpcRequest::GetState).await.ok();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(win) = weak.upgrade() else {
+                    return;
+                };
+                let reverted_autostart = {
+                    let mut guard = shared_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if mutates_camera {
+                        guard.camera_mutation_pending =
+                            guard.camera_mutation_pending.saturating_sub(1);
+                    }
+                    if let Some(IpcResponse::State { snapshot }) = latest {
+                        guard.settings = snapshot.settings;
+                    }
+                    guard.settings.start_with_windows
+                };
+                win.set_start_with_windows(reverted_autostart);
+                win.set_general_notice(message.into());
+            });
+        }
+        _ => {
+            if mutates_camera {
+                let mut guard = shared_ref
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.camera_mutation_pending = guard.camera_mutation_pending.saturating_sub(1);
+            }
+        }
+    }
+}
+
+async fn handle_detect_location_cmd(
+    requester: &IpcRequester,
+    window_weak: &slint::Weak<SettingsWindow>,
+    shared: &Arc<Mutex<SharedUiState>>,
+) {
+    let response = requester.request(IpcRequest::DetectLocation).await;
     let weak = window_weak.clone();
     let shared_ref = Arc::clone(shared);
     let _ = slint::invoke_from_event_loop(move || {
@@ -355,11 +465,11 @@ async fn handle_detect_location_cmd(
 }
 
 async fn handle_list_cameras_cmd(
-    client: &mut IpcClient,
+    requester: &IpcRequester,
     window_weak: &slint::Weak<SettingsWindow>,
     shared: &Arc<Mutex<SharedUiState>>,
 ) {
-    if let Ok(IpcResponse::Cameras { cameras }) = client.request(IpcRequest::ListCameras).await {
+    if let Ok(IpcResponse::Cameras { cameras }) = requester.request(IpcRequest::ListCameras).await {
         let weak = window_weak.clone();
         let shared_ref = Arc::clone(shared);
         let _ = slint::invoke_from_event_loop(move || {
@@ -390,11 +500,11 @@ async fn handle_list_cameras_cmd(
 }
 
 async fn handle_measure_light_cmd(
-    client: &mut IpcClient,
+    requester: &IpcRequester,
     window_weak: &slint::Weak<SettingsWindow>,
     shared: &Arc<Mutex<SharedUiState>>,
 ) {
-    let response = client.request(IpcRequest::MeasureLight).await;
+    let response = requester.request(IpcRequest::MeasureLight).await;
     let weak = window_weak.clone();
     let shared_ref = Arc::clone(shared);
     let _ = slint::invoke_from_event_loop(move || {
@@ -464,6 +574,7 @@ impl SharedUiState {
 }
 
 fn apply_camera_ui(win: &SettingsWindow, cam_ui: &CameraUiSnapshot, update_status: bool) {
+    win.set_camera_enabled(cam_ui.camera_enabled);
     win.set_calibration_summary(cam_ui.calibration_summary.as_str().into());
     win.set_selected_camera_index(cam_ui.selected_idx);
     win.set_has_camera_choice(cam_ui.has_choice);
@@ -473,19 +584,19 @@ fn apply_camera_ui(win: &SettingsWindow, cam_ui: &CameraUiSnapshot, update_statu
 }
 
 async fn handle_calibrate_light_cmd(
-    client: &mut IpcClient,
+    requester: &IpcRequester,
     level: CalibrationLevel,
     brightness: i32,
     window_weak: &slint::Weak<SettingsWindow>,
     shared: &Arc<Mutex<SharedUiState>>,
 ) {
-    let response = client
+    let response = requester
         .request(IpcRequest::CalibrateLight { level, brightness })
         .await;
-    let _ = client
+    let _ = requester
         .request(IpcRequest::SetPreviewBrightness { brightness: None })
         .await;
-    let latest_state = client.request(IpcRequest::GetState).await.ok();
+    let latest_state = requester.request(IpcRequest::GetState).await.ok();
 
     let weak = window_weak.clone();
     let shared_ref = Arc::clone(shared);
@@ -541,10 +652,12 @@ fn handle_daemon_event(
                     guard.status.clone_from(&snapshot.status);
                     guard.ambient_reading.clone_from(&snapshot.ambient_reading);
                     guard.ambient_error.clone_from(&snapshot.ambient_error);
-                    guard
-                        .settings
-                        .camera_light
-                        .clone_from(&snapshot.settings.camera_light);
+                    if guard.camera_mutation_pending == 0 {
+                        guard
+                            .settings
+                            .camera_light
+                            .clone_from(&snapshot.settings.camera_light);
+                    }
                     (guard.camera_ui(None), guard.settings.clone())
                 };
 
@@ -897,18 +1010,40 @@ fn wire_callbacks(
                     win.set_sun_times(describe_sun_times(Some(loc)).into());
                 }
                 push_settings(&shared, &tx, |s| s.location = Some(loc));
+            } else if (!lat_text.trim().is_empty() || !lon_text.trim().is_empty())
+                && let Some(win) = weak.upgrade()
+            {
+                win.set_location_message(
+                    "Enter latitude (−90 to 90) and longitude (−180 to 180).".into(),
+                );
             }
         });
     }
 
     // Schedule & Room lights: HH:MM time text edits
     {
+        let weak = window.as_weak();
         let shared = Arc::clone(shared);
         let tx = cmd_tx.clone();
         window.on_time_edited(move |field, text| {
             let Some(time) = parse_time_hhmm(&text) else {
+                if let Some(win) = weak.upgrade() {
+                    let hint = "Enter time as HH:MM (00:00–23:59).";
+                    if field <= 1 {
+                        win.set_schedule_time_hint(hint.into());
+                    } else {
+                        win.set_room_light_time_hint(hint.into());
+                    }
+                }
                 return;
             };
+            if let Some(win) = weak.upgrade() {
+                if field <= 1 {
+                    win.set_schedule_time_hint(SharedString::new());
+                } else {
+                    win.set_room_light_time_hint(SharedString::new());
+                }
+            }
             push_settings(&shared, &tx, |s| match field {
                 0 => s.night_start = time,
                 1 => s.night_end = time,
@@ -987,7 +1122,18 @@ fn wire_callbacks(
         let shared = Arc::clone(shared);
         let tx = cmd_tx.clone();
         window.on_camera_enabled_toggled(move |enabled| {
-            push_settings(&shared, &tx, |s| s.camera_light.enabled = enabled);
+            let updated = {
+                let mut guard = shared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.camera_mutation_pending = guard.camera_mutation_pending.saturating_add(1);
+                guard.settings.camera_light.enabled = enabled;
+                guard.settings.clone()
+            };
+            let _ = tx.send(UiCommand::UpdateSettings {
+                settings: Box::new(updated),
+                mutates_camera: true,
+            });
         });
     }
     {
@@ -1005,6 +1151,7 @@ fn wire_callbacks(
                 let Some(cam) = guard.cameras.get(idx).cloned() else {
                     return;
                 };
+                guard.camera_mutation_pending = guard.camera_mutation_pending.saturating_add(1);
                 guard.settings.camera_light = guard.settings.camera_light.with_camera(&cam.id);
                 (cam, guard.camera_ui(None))
             };
@@ -1124,7 +1271,10 @@ fn push_settings(
         mutate(&mut guard.settings);
         guard.settings.clone()
     };
-    let _ = tx.send(UiCommand::UpdateSettings(next));
+    let _ = tx.send(UiCommand::UpdateSettings {
+        settings: Box::new(next),
+        mutates_camera: false,
+    });
 }
 
 pub(crate) fn kelvin_to_warmth_step(kelvin: i32) -> i32 {

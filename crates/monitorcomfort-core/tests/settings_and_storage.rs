@@ -404,9 +404,9 @@ fn ui_state_store_persistence_and_error_recovery() {
 
     // Write failure warns and still updates in-memory state
     fs::remove_file(&state_path).unwrap();
-    fs::create_dir(dir.join("ui-state.json.tmp")).unwrap();
     let mut w_fail = Vec::new();
     let mut store_fail = UiStateStore::new(SettingsFiles::ui_state_file(dir), |w| w_fail.push(w));
+    fs::create_dir(&state_path).unwrap();
     store_fail.remember_settings_page(SettingsPage::Monitors);
     assert_eq!(store_fail.settings_page(), SettingsPage::Monitors);
     assert_eq!(w_fail.len(), 1);
@@ -512,4 +512,39 @@ fn concurrent_reads_of_settings_file_never_fail() {
     for handle in handles {
         handle.join().unwrap();
     }
+}
+
+#[test]
+fn partial_monitor_settings_entries_keep_defaults_and_excess_entries_are_capped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = SettingsFiles::settings(tmp.path());
+    fs::write(
+        tmp.path().join("settings.json"),
+        r#"{ "schemaVersion": 3, "monitors": { "ACR0B70": { "brightnessOffset": 5 } } }"#,
+    )
+    .unwrap();
+
+    let loaded = file.load();
+    assert!(loaded.problem.is_none(), "unexpected {:?}", loaded.problem);
+    assert_eq!(
+        loaded.value.for_monitor("ACR0B70"),
+        MonitorSettings {
+            enabled: true,
+            brightness_offset: 5,
+            neutral_gain: 50,
+        }
+    );
+
+    let mut huge = ComfortSettings::default();
+    for i in 0..80 {
+        huge = huge.with_monitor(&format!("MON{i:03}"), MonitorSettings::default());
+    }
+    huge = huge.with_monitor(&"X".repeat(300), MonitorSettings::default());
+    let (normalized, corrections) = huge.normalize();
+    assert!(normalized.monitors.len() <= 64);
+    assert!(
+        corrections
+            .iter()
+            .any(|msg| msg.contains("excess monitor setting"))
+    );
 }

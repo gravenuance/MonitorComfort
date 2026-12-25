@@ -194,27 +194,34 @@ pub fn is_linux_dev_build_path(path: &str) -> bool {
 }
 
 /// Escapes an executable path for the `Exec=` field of a Freedesktop `.desktop` file.
-fn escape_desktop_exec_arg(arg: &str) -> String {
+///
+/// The Desktop Entry Spec applies general string unescaping first (collapsing `\\` -> `\`)
+/// and `Exec` quoted-argument unescaping second (handling `\"`, `` \` ``, `\$`, `\\`).
+/// Control characters (including newlines) are rejected so they cannot inject extra keys.
+fn escape_desktop_exec_arg(arg: &str) -> Result<String, String> {
+    if arg.is_empty() || arg.chars().any(char::is_control) {
+        return Err("executable path contains invalid control characters".to_owned());
+    }
     let mut escaped = String::with_capacity(arg.len() + 2);
     escaped.push('"');
     for ch in arg.chars() {
         match ch {
-            '"' | '`' | '$' | '\\' => {
-                escaped.push('\\');
-                escaped.push(ch);
-            }
+            '"' => escaped.push_str(r#"\\""#),
+            '`' => escaped.push_str(r"\\`"),
+            '$' => escaped.push_str(r"\\$"),
+            '\\' => escaped.push_str(r"\\\\"),
             '%' => escaped.push_str("%%"),
             _ => escaped.push(ch),
         }
     }
     escaped.push('"');
-    escaped
+    Ok(escaped)
 }
 
 /// Renders the XDG autostart `.desktop` entry for `MonitorComfort`.
-pub fn render_autostart_desktop_entry(exe_path: &str) -> String {
-    let exec = escape_desktop_exec_arg(exe_path);
-    format!(
+pub fn render_autostart_desktop_entry(exe_path: &str) -> Result<String, String> {
+    let exec = escape_desktop_exec_arg(exe_path)?;
+    Ok(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Version=1.0\n\
@@ -224,7 +231,55 @@ pub fn render_autostart_desktop_entry(exe_path: &str) -> String {
          Terminal=false\n\
          StartupNotify=false\n\
          X-GNOME-Autostart-enabled=true\n"
+    ))
+}
+
+/// Resolves the XDG autostart `.desktop` file path using an absolute `XDG_CONFIG_HOME` or `HOME`.
+pub fn resolve_xdg_autostart_path(
+    xdg_config_home: Option<&str>,
+    home: Option<&str>,
+    desktop_file_name: &str,
+) -> Option<std::path::PathBuf> {
+    if let Some(xdg) = xdg_config_home.map(str::trim)
+        && xdg.starts_with('/')
+    {
+        return Some(
+            std::path::Path::new(xdg)
+                .join("autostart")
+                .join(desktop_file_name),
+        );
+    }
+    let home = home.map(str::trim).filter(|h| h.starts_with('/'))?;
+    Some(
+        std::path::Path::new(home)
+            .join(".config")
+            .join("autostart")
+            .join(desktop_file_name),
     )
+}
+
+/// Picks the output containing `window`'s center, falling back to `outputs[0]` or `fallback`.
+pub fn select_output_or_fallback(
+    outputs: &[(String, monitorcomfort_core::context::PixelRect)],
+    window: monitorcomfort_core::context::PixelRect,
+    fallback: (String, monitorcomfort_core::context::PixelRect),
+) -> (String, monitorcomfort_core::context::PixelRect) {
+    let cx = i64::from(window.left) + i64::from(window.right);
+    let cy = i64::from(window.top) + i64::from(window.bottom);
+    let center_x = (cx / 2) as i32;
+    let center_y = (cy / 2) as i32;
+
+    outputs
+        .iter()
+        .find(|(_, rect)| {
+            center_x >= rect.left
+                && center_x < rect.right
+                && center_y >= rect.top
+                && center_y < rect.bottom
+        })
+        .or_else(|| outputs.first())
+        .cloned()
+        .unwrap_or(fallback)
 }
 
 /// Classified Linux desktop session for full-screen detection capability reporting.
@@ -401,10 +456,38 @@ mod tests {
         ));
         assert!(!is_linux_dev_build_path("/usr/local/bin/MonitorComfort"));
 
-        let entry = render_autostart_desktop_entry("/home/me/My Apps/MonitorComfort");
+        let entry = render_autostart_desktop_entry("/home/me/My Apps/MonitorComfort").unwrap();
         assert!(entry.contains("[Desktop Entry]\n"));
         assert!(entry.contains("Exec=\"/home/me/My Apps/MonitorComfort\"\n"));
         assert!(entry.contains("X-GNOME-Autostart-enabled=true\n"));
+
+        // Double-layer escaping for Exec quoted arguments + percent
+        let special =
+            render_autostart_desktop_entry(r#"/home/me/a"b$c`d\e%f/MonitorComfort"#).unwrap();
+        assert!(
+            special.contains("Exec=\"/home/me/a\\\\\"b\\\\$c\\\\`d\\\\\\\\e%%f/MonitorComfort\"\n")
+        );
+
+        // Control characters (e.g. newline key injection) are rejected
+        assert!(render_autostart_desktop_entry("/tmp/x\nExec=/bin/sh").is_err());
+        assert!(render_autostart_desktop_entry("/tmp/x\r/app").is_err());
+        assert!(render_autostart_desktop_entry("").is_err());
+
+        // Relative XDG_CONFIG_HOME is ignored in favor of HOME/.config
+        let resolved =
+            resolve_xdg_autostart_path(Some("relative/cfg"), Some("/home/me"), "mc.desktop");
+        assert_eq!(
+            resolved,
+            Some(std::path::PathBuf::from(
+                "/home/me/.config/autostart/mc.desktop"
+            ))
+        );
+
+        // Empty RandR output list falls back cleanly without panicking
+        let fallback_rect = monitorcomfort_core::context::PixelRect::new(0, 0, 1920, 1080);
+        let picked =
+            select_output_or_fallback(&[], fallback_rect, ("X11".to_owned(), fallback_rect));
+        assert_eq!(picked, ("X11".to_owned(), fallback_rect));
     }
 
     #[test]

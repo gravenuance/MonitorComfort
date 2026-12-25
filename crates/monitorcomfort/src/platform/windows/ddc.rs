@@ -72,6 +72,7 @@ impl MonitorHandle for WindowsMonitorHandle {
     }
 
     fn read_capabilities(&self) -> Option<String> {
+        const MAX_CAPABILITIES_BYTES: u32 = 65_536;
         let handle = *self
             .handle
             .lock()
@@ -82,7 +83,10 @@ impl MonitorHandle for WindowsMonitorHandle {
 
         let mut length = 0_u32;
         // SAFETY: `handle` is a valid physical monitor handle protected by `self.handle`.
-        if unsafe { GetCapabilitiesStringLength(handle, &raw mut length) } == 0 || length == 0 {
+        if unsafe { GetCapabilitiesStringLength(handle, &raw mut length) } == 0
+            || length == 0
+            || length > MAX_CAPABILITIES_BYTES
+        {
             return None;
         }
 
@@ -212,6 +216,7 @@ impl WindowsMonitorBackend {
         // SAFETY: `hmonitor` was returned by `EnumDisplayMonitors`.
         if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &raw mut count) }.is_err()
             || count == 0
+            || count > 64
         {
             return;
         }

@@ -8,7 +8,8 @@ use monitorcomfort_core::clock::Clock;
 use monitorcomfort_core::colour::{ColourTemperature, RgbGains};
 use monitorcomfort_core::context::SettledValue;
 use monitorcomfort_core::monitors::{
-    MonitorLevels, MonitorSupport, MonitorSupportCache, ReplanSchedule, VcpCode, WritePolicy,
+    MonitorIdentity, MonitorLevels, MonitorSupport, MonitorSupportCache, ReplanSchedule, VcpCode,
+    WritePolicy,
 };
 use monitorcomfort_core::planning::{AmbientSource, ComfortPlan, ComfortPlanner, Phase};
 use monitorcomfort_core::settings::{
@@ -428,9 +429,7 @@ impl ComfortController {
     ) {
         let settings = self.settings.current();
 
-        if let Some(until) = self.get_paused_until()
-            && now < until
-        {
+        if let Some(until) = self.check_or_clear_expired_pause(now) {
             self.publish(ComfortStatus {
                 state: ControllerState::Paused,
                 plan: None,
@@ -442,7 +441,6 @@ impl ComfortController {
             return;
         }
 
-        self.set_paused_until(None);
         let Some(location) = settings.location else {
             self.publish(ComfortStatus {
                 state: ControllerState::NeedsLocation,
@@ -513,7 +511,7 @@ impl ComfortController {
         let fullscreen_id = state.fullscreen.current().as_deref().and_then(|fs_dev| {
             monitors
                 .iter()
-                .find(|m| m.device_name() == fs_dev)
+                .find(|m| MonitorIdentity::same_display_device(m.device_name(), fs_dev))
                 .map(|m| m.id().to_owned())
         });
         let preview = match self.preview_brightness.load(Ordering::Acquire) {
@@ -803,6 +801,21 @@ impl ComfortController {
             .paused_until
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn check_or_clear_expired_pause(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let mut guard = self
+            .paused_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match *guard {
+            Some(until) if now < until => Some(until),
+            Some(_) => {
+                *guard = None;
+                None
+            }
+            None => None,
+        }
     }
 
     fn set_paused_until(&self, value: Option<DateTime<Utc>>) {
@@ -1235,5 +1248,69 @@ mod tests {
         controller.step_once().await;
         assert_eq!(mon2.lock().expect("lock").values[&VcpCode::Brightness], 20);
         assert_eq!(mon1.lock().expect("lock").values[&VcpCode::Brightness], 80);
+    }
+
+    #[tokio::test]
+    async fn atomic_pause_expiry_and_linux_connector_alias_matching() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = SettingsService::new(SettingsFiles::settings(dir.path()));
+        settings.update(|s| {
+            let mut next = s.clone();
+            next.location = Some(GeoLocation::new(52.52, 13.405).expect("coords"));
+            next.day.brightness = 80;
+            next.fullscreen.dim_other_monitors = true;
+            next.fullscreen.other_monitor_brightness_percent = 25;
+            next
+        });
+        let clock = Arc::new(FakeClock::new(
+            Utc.with_ymd_and_hms(2026, 6, 15, 11, 0, 0).unwrap(),
+        ));
+        let mon1 = make_monitor("MON1", "HDMI-A-1", 80, true);
+        let mon2 = make_monitor("MON2", "DP-1", 80, true);
+        let backend = Arc::new(FakeMonitors::with(vec![
+            Arc::clone(&mon1),
+            Arc::clone(&mon2),
+        ]));
+        let fs = Arc::new(FakeFullscreen(Mutex::new(FullscreenDetection::Active(
+            FullscreenWindow {
+                device_name: "HDMI-1".to_owned(),
+                window_class: "mpv".to_owned(),
+                process_name: "mpv".to_owned(),
+                bounds: PixelRect::new(0, 0, 2560, 1440),
+            },
+        ))));
+        let ambient = AmbientLightService::new(
+            Arc::clone(&settings),
+            Arc::new(NullMeter),
+            Arc::new(NullIdle),
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(|| false),
+        );
+        let controller = ComfortController::new(
+            settings,
+            backend,
+            Arc::clone(&fs) as Arc<dyn FullscreenBackend>,
+            SettingsFiles::originals(dir.path()),
+            ambient,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+
+        // X11 RandR "HDMI-1" must match DRM "HDMI-A-1" and dim DP-1 after settle.
+        controller.step_once().await;
+        clock.advance(Duration::from_secs(3));
+        controller.step_once().await;
+        assert_eq!(mon2.lock().expect("lock").values[&VcpCode::Brightness], 20);
+        assert_eq!(mon1.lock().expect("lock").values[&VcpCode::Brightness], 80);
+
+        // check_or_clear_expired_pause clears expired pause but preserves active future pause.
+        let now = clock.now_utc();
+        controller.pause_until(now - chrono::Duration::seconds(1));
+        assert_eq!(controller.check_or_clear_expired_pause(now), None);
+        assert!(!controller.is_paused());
+
+        let future = now + chrono::Duration::minutes(30);
+        controller.pause_until(future);
+        assert_eq!(controller.check_or_clear_expired_pause(now), Some(future));
+        assert!(controller.is_paused());
     }
 }

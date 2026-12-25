@@ -143,7 +143,7 @@ Download `MonitorComfort-<version>-win-x64.exe` (Windows) or
 `MonitorComfort-<version>-linux-x64` (Linux) from the
 [latest release](https://github.com/gravenuance/MonitorComfort/releases/latest), put it anywhere
 permanent and run it (`chmod +x MonitorComfort-<version>-linux-x64` on Linux). Turning on
-**Start with Windows** / **Start at sign-in** in settings registers that copy to start at sign-in.
+**Start with Windows** / **Start on sign-in** in settings registers that copy to start at sign-in.
 
 The Windows executable is unsigned, so Windows SmartScreen may warn on first launch (**More info**
 → **Run anyway**). Before running a downloaded binary, compare its checksum with the `.sha256`

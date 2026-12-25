@@ -42,15 +42,14 @@ impl LocationBackend for LinuxLocationBackend {
             .build()
             .map_err(|_| LocationLookupError::Failed)?;
 
-        match rt.block_on(tokio::time::timeout(
+        if let Ok(result) = rt.block_on(tokio::time::timeout(
             LOOKUP_TIMEOUT,
             fetch_geoclue_location(),
         )) {
-            Ok(result) => result,
-            Err(_) => {
-                warn!("GeoClue2 location lookup timed out");
-                Err(LocationLookupError::TimedOut)
-            }
+            result
+        } else {
+            warn!("GeoClue2 location lookup timed out");
+            Err(LocationLookupError::TimedOut)
         }
     }
 }
@@ -96,6 +95,7 @@ async fn fetch_geoclue_location() -> Result<GeoLocation, LocationLookupError> {
 
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
+        .sender(GEOCLUE_SERVICE)
         .interface(GEOCLUE_CLIENT_IFACE)
         .member("LocationUpdated")
         .path(client_path.as_str())

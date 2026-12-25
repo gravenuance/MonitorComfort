@@ -9,11 +9,11 @@ use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, Window};
 
 use crate::platform::linux_protocol::{
     DesktopSessionKind, GNOME_WAYLAND_FULLSCREEN_NOTICE, OTHER_WAYLAND_FULLSCREEN_NOTICE,
-    detect_desktop_session,
+    detect_desktop_session, select_output_or_fallback,
 };
 use crate::platform::{FullscreenBackend, FullscreenDetection, FullscreenWindow};
 
-/// Linux full-screen detector: uses X11 EWMH + RandR on X11 sessions and reports
+/// Linux full-screen detector: uses X11 EWMH + `RandR` on X11 sessions and reports
 /// a clear unavailable notice on GNOME Wayland.
 pub struct LinuxFullscreenBackend {
     session: DesktopSessionKind,
@@ -99,12 +99,16 @@ fn detect_x11_fullscreen() -> FullscreenDetection {
         .is_some_and(|atoms| atoms.contains(&fullscreen_atom));
 
     let outputs = query_randr_outputs(&conn, root, screen);
-    let (device_name, monitor_rect) = match_output(&outputs, bounds).unwrap_or_else(|| {
-        outputs
-            .first()
-            .cloned()
-            .expect("query_randr_outputs always returns at least one output")
-    });
+    let fallback = (
+        "X11".to_owned(),
+        PixelRect::new(
+            0,
+            0,
+            i32::from(screen.width_in_pixels),
+            i32::from(screen.height_in_pixels),
+        ),
+    );
+    let (device_name, monitor_rect) = select_output_or_fallback(&outputs, bounds, fallback);
 
     let window_class = read_wm_class(&conn, active_win).unwrap_or_default();
     let is_fullscreen = has_fs_state || FullscreenRule::covers(bounds, monitor_rect, &window_class);
@@ -208,11 +212,23 @@ fn query_randr_outputs<C: Connection>(
     root: Window,
     screen: &x11rb::protocol::xproto::Screen,
 ) -> Vec<(String, PixelRect)> {
+    let fallback_output = || {
+        vec![(
+            "X11".to_owned(),
+            PixelRect::new(
+                0,
+                0,
+                i32::from(screen.width_in_pixels),
+                i32::from(screen.height_in_pixels),
+            ),
+        )]
+    };
+
     let Ok(res_cookie) = conn.randr_get_screen_resources_current(root) else {
-        return Vec::new();
+        return fallback_output();
     };
     let Ok(res) = res_cookie.reply() else {
-        return Vec::new();
+        return fallback_output();
     };
 
     let mut outputs = Vec::new();
@@ -245,36 +261,10 @@ fn query_randr_outputs<C: Connection>(
     }
 
     if outputs.is_empty() {
-        outputs.push((
-            "X11".to_owned(),
-            PixelRect::new(
-                0,
-                0,
-                i32::from(screen.width_in_pixels),
-                i32::from(screen.height_in_pixels),
-            ),
-        ));
+        return fallback_output();
     }
 
     outputs
-}
-
-fn match_output(outputs: &[(String, PixelRect)], window: PixelRect) -> Option<(String, PixelRect)> {
-    let cx = i64::from(window.left) + i64::from(window.right);
-    let cy = i64::from(window.top) + i64::from(window.bottom);
-    let center_x = (cx / 2) as i32;
-    let center_y = (cy / 2) as i32;
-
-    outputs
-        .iter()
-        .find(|(_, rect)| {
-            center_x >= rect.left
-                && center_x < rect.right
-                && center_y >= rect.top
-                && center_y < rect.bottom
-        })
-        .or_else(|| outputs.first())
-        .cloned()
 }
 
 fn process_name_from_pid(pid: u32) -> Option<String> {

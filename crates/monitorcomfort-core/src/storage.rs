@@ -83,12 +83,12 @@ impl StorageLocations {
     /// Creates the folders. A log folder that cannot be created falls back to the default,
     /// so a bad override never stops the tray app from starting.
     pub fn create_directories(mut self) -> Result<Self, std::io::Error> {
-        fs::create_dir_all(&self.settings_directory)?;
-        if let Err(err) = fs::create_dir_all(&self.log_directory) {
+        create_private_dir_all(&self.settings_directory)?;
+        if let Err(err) = create_private_dir_all(&self.log_directory) {
             if self.log_directory == self.default_log_directory {
                 return Err(err);
             }
-            fs::create_dir_all(&self.default_log_directory)?;
+            create_private_dir_all(&self.default_log_directory)?;
             let failed = self.log_directory.display().to_string();
             self.log_directory = self.default_log_directory.clone();
             self.warning = Some(format!(
@@ -98,6 +98,23 @@ impl StorageLocations {
             ));
         }
         Ok(self)
+    }
+}
+
+/// Creates a directory (and any parents) restricted to the current user (`0700`) on Unix.
+pub fn create_private_dir_all(path: &Path) -> Result<(), std::io::Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
     }
 }
 

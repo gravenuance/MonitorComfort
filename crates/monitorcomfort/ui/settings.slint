@@ -596,6 +596,7 @@ export component SettingsWindow inherits Window {
     // General
     in property <string> autostart-label: "Start with Windows";
     in-out property <bool> start-with-windows: true;
+    in property <string> general-notice: "";
 
     // Profiles
     in-out property <int> day-brightness: 60;
@@ -625,11 +626,13 @@ export component SettingsWindow inherits Window {
     in-out property <string> longitude-text: "";
     in-out property <string> night-start-text: "22:30";
     in-out property <string> night-end-text: "07:00";
+    in property <string> schedule-time-hint: "";
 
     // Room lights
     in-out property <bool> room-light-enabled: true;
     in-out property <string> lights-on-text: "16:00";
     in-out property <string> lights-off-text: "23:00";
+    in property <string> room-light-time-hint: "";
     in-out property <bool> light-curve: false;
     in-out property <int> light-colour-index: 1;
     in-out property <int> light-level-index: 1;
@@ -829,25 +832,33 @@ export component SettingsWindow inherits Window {
                         alignment: start;
 
                         // Page 0: General
-                        if root.selected-page == 0 : Card {
-                            HorizontalLayout {
-                                padding: 14px;
-                                spacing: 12px;
+                        if root.selected-page == 0 : VerticalLayout {
+                            spacing: 12px;
 
-                                Text {
-                                    text: root.autostart-label;
-                                    color: Theme.ink;
-                                    font-size: 14px;
-                                    font-weight: 500;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 1;
-                                }
+                            Card {
+                                HorizontalLayout {
+                                    padding: 14px;
+                                    spacing: 12px;
 
-                                ComfortSwitch {
-                                    checked <=> root.start-with-windows;
-                                    label: root.autostart-label;
-                                    toggled(v) => { root.start-with-windows-toggled(v); }
+                                    Text {
+                                        text: root.autostart-label;
+                                        color: Theme.ink;
+                                        font-size: 14px;
+                                        font-weight: 500;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+
+                                    ComfortSwitch {
+                                        checked <=> root.start-with-windows;
+                                        label: root.autostart-label;
+                                        toggled(v) => { root.start-with-windows-toggled(v); }
+                                    }
                                 }
+                            }
+
+                            if root.general-notice != "" : NoticeBanner {
+                                message: root.general-notice;
                             }
                         }
 
@@ -1066,6 +1077,13 @@ export component SettingsWindow inherits Window {
                                     edited(val) => { root.time-edited(1, val); }
                                     stepped(d) => { root.time-stepped(1, d); }
                                 }
+
+                                if root.schedule-time-hint != "" : Text {
+                                    text: root.schedule-time-hint;
+                                    color: Theme.accent;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                }
                             }
                         }
 
@@ -1106,6 +1124,13 @@ export component SettingsWindow inherits Window {
                                         text <=> root.lights-off-text;
                                         edited(val) => { root.time-edited(3, val); }
                                         stepped(d) => { root.time-stepped(3, d); }
+                                    }
+
+                                    if root.room-light-time-hint != "" : Text {
+                                        text: root.room-light-time-hint;
+                                        color: Theme.accent;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
                                     }
 
                                     HorizontalLayout {

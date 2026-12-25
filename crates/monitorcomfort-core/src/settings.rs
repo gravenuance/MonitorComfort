@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, NaiveTime, Utc};
 use serde::de::{MapAccess, Visitor};
@@ -13,6 +15,7 @@ use thiserror::Error;
 use crate::ambient::{AmbientCalibration, CameraResponse};
 use crate::colour::ColourTemperature;
 use crate::solar::GeoLocation;
+use crate::storage::create_private_dir_all;
 
 mod time_hhmmss {
     use chrono::NaiveTime;
@@ -192,7 +195,7 @@ impl Default for FullscreenSettings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct MonitorSettings {
     pub enabled: bool,
     pub brightness_offset: i32,
@@ -377,6 +380,9 @@ impl ComfortSettings {
 
     /// Clamps every value into its valid range and lists what had to change.
     pub fn normalize(&self) -> (Self, Vec<String>) {
+        const MAX_MONITOR_ENTRIES: usize = 64;
+        const MAX_MONITOR_ID_LEN: usize = 256;
+
         let mut corrections = Vec::new();
 
         let mut clamp_i32 = |name: &str, value: i32, min: i32, max: i32| -> i32 {
@@ -406,7 +412,12 @@ impl ComfortSettings {
         let night = clamp_profile("Night", self.night);
 
         let mut monitors = MonitorSettingsMap::new();
+        let mut dropped_monitors = 0_usize;
         for (id, m) in self.monitors.iter() {
+            if monitors.len() >= MAX_MONITOR_ENTRIES || id.len() > MAX_MONITOR_ID_LEN {
+                dropped_monitors += 1;
+                continue;
+            }
             let offset = clamp_i32(
                 &format!("{id} brightness offset"),
                 m.brightness_offset,
@@ -449,6 +460,12 @@ impl ComfortSettings {
             brightness_per_stop,
             ..self.camera_light.clone()
         };
+
+        if dropped_monitors > 0 {
+            corrections.push(format!(
+                "Dropped {dropped_monitors} invalid or excess monitor setting entries"
+            ));
+        }
 
         let normalized = Self {
             schema_version: Self::CURRENT_SCHEMA_VERSION,
@@ -739,30 +756,26 @@ where
         }
     }
 
-    /// Writes to a temporary file, then swaps it in, so a crash never leaves half a file.
+    /// Writes to a unique temporary file, then swaps it in, so a crash never leaves half a file.
     pub fn save(&self, value: &T) -> Result<(), JsonFileError> {
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|source| JsonFileError::Io {
+            create_private_dir_all(parent).map_err(|source| JsonFileError::Io {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
 
-        let mut temp = self.path.as_os_str().to_os_string();
-        temp.push(".tmp");
-        let temp_path = PathBuf::from(temp);
-
         let serialized = serde_json::to_string_pretty(value)?;
-        fs::write(&temp_path, serialized).map_err(|source| JsonFileError::Io {
-            path: temp_path.clone(),
-            source,
-        })?;
-        fs::rename(&temp_path, &self.path).map_err(|source| JsonFileError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
+        let temp_path = write_unique_private_temp(&self.path, serialized.as_bytes())?;
+        if let Err(source) = fs::rename(&temp_path, &self.path) {
+            let _ = fs::remove_file(&temp_path);
+            return Err(JsonFileError::Io {
+                path: self.path.clone(),
+                source,
+            });
+        }
         Ok(())
     }
 
@@ -780,9 +793,17 @@ where
     }
 
     fn copy_aside(&self, suffix: &str) {
+        let Ok(bytes) = fs::read(&self.path) else {
+            return;
+        };
         let mut dest = self.path.as_os_str().to_os_string();
         dest.push(suffix);
-        let _ = fs::copy(&self.path, PathBuf::from(dest));
+        let dest_path = PathBuf::from(dest);
+        if let Ok(temp_path) = write_unique_private_temp(&dest_path, &bytes)
+            && fs::rename(&temp_path, &dest_path).is_err()
+        {
+            let _ = fs::remove_file(&temp_path);
+        }
     }
 
     fn file_name(&self) -> String {
@@ -791,6 +812,55 @@ where
             .and_then(|n| n.to_str())
             .map_or_else(|| self.path.display().to_string(), str::to_owned)
     }
+}
+
+fn write_unique_private_temp(target: &Path, bytes: &[u8]) -> Result<PathBuf, JsonFileError> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let mut temp = target.as_os_str().to_os_string();
+        temp.push(format!(".{pid}.{seq}.tmp"));
+        let temp_path = PathBuf::from(temp);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+
+        match opts.open(&temp_path) {
+            Ok(mut file) => {
+                if let Err(source) = file.write_all(bytes).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(JsonFileError::Io {
+                        path: temp_path,
+                        source,
+                    });
+                }
+                return Ok(temp_path);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(source) => {
+                return Err(JsonFileError::Io {
+                    path: temp_path,
+                    source,
+                });
+            }
+        }
+    }
+
+    Err(JsonFileError::Io {
+        path: target.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary file",
+        ),
+    })
 }
 
 fn merge_into(target: &mut Map<String, Value>, source: Map<String, Value>) {

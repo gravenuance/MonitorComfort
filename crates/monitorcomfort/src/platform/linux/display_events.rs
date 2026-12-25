@@ -57,6 +57,7 @@ fn run_event_loop(tx: &mpsc::UnboundedSender<DisplayEvent>) {
 async fn watch_dbus_signals(tx: &mpsc::UnboundedSender<DisplayEvent>) {
     let mut sleep_stream = connect_signal_stream(
         Connection::system().await,
+        "org.freedesktop.login1",
         "org.freedesktop.login1.Manager",
         "PrepareForSleep",
         "/org/freedesktop/login1",
@@ -64,6 +65,7 @@ async fn watch_dbus_signals(tx: &mpsc::UnboundedSender<DisplayEvent>) {
     .await;
     let mut mutter_stream = connect_signal_stream(
         Connection::session().await,
+        "org.gnome.Mutter.DisplayConfig",
         "org.gnome.Mutter.DisplayConfig",
         "MonitorsChanged",
         "/org/gnome/Mutter/DisplayConfig",
@@ -114,6 +116,7 @@ async fn watch_dbus_signals(tx: &mpsc::UnboundedSender<DisplayEvent>) {
 
 async fn connect_signal_stream(
     conn: zbus::Result<Connection>,
+    sender: &str,
     interface: &str,
     member: &str,
     path: &str,
@@ -127,6 +130,7 @@ async fn connect_signal_stream(
     };
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
+        .sender(sender)
         .interface(interface)
         .member(member)
         .path(path)

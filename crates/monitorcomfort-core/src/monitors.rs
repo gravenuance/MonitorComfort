@@ -271,12 +271,47 @@ impl MonitorIdentity {
         let _prefix = parts.next()?;
         let hw = parts.next()?;
         let instance = parts.next()?;
-        if hw.is_empty() || instance.is_empty() {
+        if !is_safe_device_segment(hw) || !is_safe_device_segment(instance) {
             None
         } else {
             Some((hw.to_owned(), instance.to_owned()))
         }
     }
+
+    /// Returns true when two platform display device names refer to the same output.
+    ///
+    /// Handles exact case-insensitive matches (such as Windows `\\.\DISPLAY1`) as well as
+    /// Linux DRM vs X11 `RandR` naming differences (`HDMI-A-1` vs `HDMI-1`, `DisplayPort-0` vs `DP-0`).
+    pub fn same_display_device(left: &str, right: &str) -> bool {
+        if left.eq_ignore_ascii_case(right) {
+            return true;
+        }
+        normalize_display_connector(left) == normalize_display_connector(right)
+    }
+}
+
+fn is_safe_device_segment(segment: &str) -> bool {
+    const MAX_SEGMENT_LEN: usize = 128;
+    !segment.is_empty()
+        && segment.len() <= MAX_SEGMENT_LEN
+        && !segment.contains("..")
+        && !segment
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\\' | '/'))
+}
+
+fn normalize_display_connector(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("hdmi-a-") {
+        return format!("hdmi-{rest}");
+    }
+    if let Some(rest) = lower.strip_prefix("hdmi-b-") {
+        return format!("hdmi-{rest}");
+    }
+    if let Some(rest) = lower.strip_prefix("displayport-") {
+        return format!("dp-{rest}");
+    }
+    lower
 }
 
 /// What this app can change on a monitor over DDC/CI.

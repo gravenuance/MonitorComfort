@@ -174,21 +174,21 @@ impl AmbientLightService {
                 .unwrap_or_else(|| "Could not read room light.".to_owned()));
         };
 
-        let Some(reading) = self.record(&sample, &response, false) else {
-            return Err(self
-                .last_error()
-                .unwrap_or_else(|| "Too dark to measure.".to_owned()));
+        let Some(light_stops) =
+            response.light_stops(sample.mean_linear_y, sample.exposure_log2, sample.gain)
+        else {
+            return Err("Too dark to measure.".to_owned());
         };
 
         let calibration = existing
             .with(
                 level,
-                CalibrationPoint::new(reading.light_stops, comfortable_brightness),
+                CalibrationPoint::new(light_stops, comfortable_brightness),
             )
             .map_err(|err| {
                 info!(
                     ?level,
-                    stops = reading.light_stops,
+                    stops = light_stops,
                     brightness = comfortable_brightness,
                     reason = err,
                     "Rejected calibration point"
@@ -211,6 +211,7 @@ impl AmbientLightService {
             .as_ref()
             .map_or("camera", |c| c.name.as_str());
 
+        let _ = self.record(&sample, &response, false);
         self.settings.update(|s| {
             let mut next = s.clone();
             next.camera_light.enabled = true;
@@ -632,5 +633,54 @@ mod tests {
             meter.measure_calls.load(Ordering::Relaxed),
             calls_after_cal + 1
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_calibration_does_not_overwrite_latest_reading() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = SettingsService::new(SettingsFiles::settings(dir.path()));
+        let clock = Arc::new(FakeClock::new(
+            Utc.with_ymd_and_hms(2026, 5, 1, 12, 0, 0).unwrap(),
+        ));
+        let meter = Arc::new(FakeMeter::new(CameraSample {
+            exposure_log2: -5,
+            gain: 0,
+            white_balance_kelvin: Some(5000),
+            mean_linear_y: 0.25,
+        }));
+        let idle = Arc::new(FakeIdle(Mutex::new(Some(Duration::from_secs(10)))));
+        let svc = AmbientLightService::new(
+            Arc::clone(&settings),
+            Arc::clone(&meter) as Arc<dyn CameraMeterBackend>,
+            Arc::clone(&idle) as Arc<dyn IdleBackend>,
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(|| false),
+        );
+
+        // First calibrate Bright point successfully.
+        svc.calibrate(
+            CalibrationLevel::Bright,
+            75,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .expect("bright calibration");
+        let recorded_after_bright = svc.latest().expect("latest reading");
+
+        // Now try to calibrate Dim at the exact same room brightness -> must be rejected
+        // AND must not update `latest` timestamp/value.
+        clock.advance(Duration::from_mins(5));
+        let err = svc
+            .calibrate(
+                CalibrationLevel::Dim,
+                25,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect_err("same-light dim point should be rejected");
+        assert_ne!(err, "");
+        assert_eq!(svc.latest(), Some(recorded_after_bright));
     }
 }
