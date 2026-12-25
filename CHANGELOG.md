@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.0 — 2026-12-25
+
 ### Added
 - Linux support targeting Ubuntu's default desktop (GNOME on Wayland, with X11 fallback): DDC/CI over `/dev/i2c-*` with DRM sysfs EDID identification, `StatusNotifierItem` tray icon, V4L2 webcam light meter, GeoClue2 location lookup, D-Bus sleep/display/idle integration, and XDG autostart. Full-screen dimming works on X11 and shows a clear notice on GNOME Wayland where foreign window state is unavailable.
 - Linux x86_64 release binary alongside the Windows x86_64 executable.
